@@ -4,6 +4,27 @@ import { generateUsername, generatePassword } from '../../../utils/username';
 import env from '../../../config/env';
 import { assertPasswordPolicy } from '../../../utils/password-policy';
 
+/**
+ * A blank or dial-code-only phone ("", "   ", "+92 ") is not a phone number.
+ * `User.phone` is unique, so storing a placeholder for every student with no
+ * phone makes the second such create fail with P2002. Normalize to NULL before
+ * `prisma.user.create()`.
+ */
+function normalizeOptionalPhone(value?: string | null): string | null {
+  const trimmed = value?.trim() ?? '';
+  if (!trimmed || /^\+?\d{1,3}$/.test(trimmed)) return null;
+  return trimmed;
+}
+
+/** First non-empty, non-dial-code-only phone from a list of fallbacks. */
+function firstUsablePhone(...values: (string | null | undefined)[]): string | null {
+  for (const value of values) {
+    const phone = normalizeOptionalPhone(value);
+    if (phone) return phone;
+  }
+  return null;
+}
+
 export interface CreateStudentInput {
   name: string;
   gender?: 'male' | 'female' | 'other';
@@ -407,8 +428,10 @@ class StudentService {
     // back to the student's own values so legacy callers (the Add-Student form,
     // which sends ONE set of numbers labelled "Guardian") keep working as before.
     // The student row itself always keeps its own phone/email/whatsapp as-is.
-    const guardianPhone = data.guardianPhone?.trim() || data.phone || null;
-    const guardianWhatsapp = data.guardianWhatsapp?.trim() || data.studentWhatsapp || null;
+    // Blank / dial-code-only values must become SQL NULL, never a shared
+    // placeholder string that occupies the unique User.phone column.
+    const guardianPhone = firstUsablePhone(data.guardianPhone, data.phone);
+    const guardianWhatsapp = firstUsablePhone(data.guardianWhatsapp, data.studentWhatsapp);
     const guardianEmail = data.guardianEmail?.trim() || data.studentEmail || null;
 
     // If guardian name provided, create parent profile and link

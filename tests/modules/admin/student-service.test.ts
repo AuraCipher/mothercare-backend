@@ -350,3 +350,44 @@ describe('StudentService.create — academic year + branch resolution', () => {
     expect(prismaMock.student.create).not.toHaveBeenCalled();
   });
 });
+
+describe('StudentService.create — guardian phone normalization', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    (prismaMock.academicYear.findFirst as jest.Mock).mockResolvedValue({ id: 'ay1', branchId: 'b1' });
+    (prismaMock.academicYear.findUnique as jest.Mock).mockResolvedValue({ id: 'ay1', branchId: 'b1' });
+    (prismaMock.group.findUnique as jest.Mock).mockResolvedValue({ academicYearId: 'ay1' });
+    (prismaMock.studentPerson.create as jest.Mock).mockResolvedValue({ id: 'person-1' });
+    (prismaMock.student.create as jest.Mock).mockResolvedValue({ id: 's1', admissionNumber: 'MCS-2026-0001' });
+    (prismaMock.user.create as jest.Mock).mockResolvedValue({ id: 'u1' });
+    (prismaMock.parentProfile.create as jest.Mock).mockResolvedValue({ id: 'pp1' });
+    (prismaMock.studentParent.create as jest.Mock).mockResolvedValue({ id: 'sp1' });
+    (prismaMock.student.findMany as jest.Mock).mockResolvedValue([]);
+    (prismaMock.$queryRawUnsafe as jest.Mock).mockRejectedValue(new Error('no seq'));
+    mockAllocation(1);
+  });
+
+  test('writes NULL (not a shared placeholder) for blank/dial-code-only guardian phones', async () => {
+    await studentService.create({
+      name: 'No Phone', groupId: 'g1', guardianName: 'Guardian',
+      phone: '+92 ', studentWhatsapp: '   ',
+    } as any);
+
+    expect(prismaMock.user.create).toHaveBeenCalledTimes(1);
+    const userData = (prismaMock.user.create as jest.Mock).mock.calls[0][0].data;
+    expect(userData.phone).toBeNull();
+    const parentData = (prismaMock.parentProfile.create as jest.Mock).mock.calls[0][0].data;
+    expect(parentData.phone).toBeNull();
+    expect(parentData.whatsapp).toBeNull();
+  });
+
+  test('uses the first usable phone when the dedicated guardian value is a bare dial code', async () => {
+    await studentService.create({
+      name: 'With Phone', groupId: 'g1', guardianName: 'Guardian',
+      guardianPhone: '+92 ', phone: '+92 300 1234567',
+    } as any);
+
+    const userData = (prismaMock.user.create as jest.Mock).mock.calls[0][0].data;
+    expect(userData.phone).toBe('+92 300 1234567');
+  });
+});
