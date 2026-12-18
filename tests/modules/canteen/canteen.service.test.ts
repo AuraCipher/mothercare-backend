@@ -513,8 +513,44 @@ describe('CanteenService', () => {
 
       expect(summary.lossTotal).toBe(20);
       expect(summary.totalSales).toBe(120);
-      expect(summary.dispatchTotals).toEqual({ sentQty: 5, returnedQty: 2, soldQty: 3 });
-      expect(summary.itemsSoldBreakdown[0]).toMatchObject({ sentQty: 5, returnedQty: 2, soldQty: 3, qtySold: 2 });
+      expect(summary.dispatchTotals).toEqual({
+        sentQty: 5, returnedQty: 2, soldQty: 3, hasDispatchData: true,
+      });
+      expect(summary.itemsSoldBreakdown[0]).toEqual({
+        productId: 'p1',
+        productName: 'Chips',
+        sentQty: 5,
+        returnedQty: 2,
+        soldQty: 3,
+        revenue: 100,
+      });
+    });
+
+    test('getDailySummary falls back to sale quantities on legacy pre-dispatch days', async () => {
+      prismaMock.canteenSale.findMany.mockResolvedValue([
+        {
+          paymentType: 'CASH',
+          totalAmount: 75,
+          items: [{ productId: 'p1', quantity: 3, unitPriceAtSale: 25, product: { name: 'Chips' } }],
+        },
+      ] as any);
+      prismaMock.canteenDailyDispatch.findMany.mockResolvedValue([]);
+
+      const summary = await canteenService.getDailySummary(branchId, '2026-06-01');
+
+      expect(summary.lossTotal).toBe(0);
+      expect(summary.totalSales).toBe(75);
+      expect(summary.dispatchTotals).toEqual({
+        sentQty: 0, returnedQty: 0, soldQty: 0, hasDispatchData: false,
+      });
+      expect(summary.itemsSoldBreakdown[0]).toEqual({
+        productId: 'p1',
+        productName: 'Chips',
+        sentQty: null,
+        returnedQty: null,
+        soldQty: 3,
+        revenue: 75,
+      });
     });
   });
 });

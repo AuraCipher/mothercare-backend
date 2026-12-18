@@ -1687,6 +1687,15 @@ export async function listSales(branchId: string, dateStr?: string) {
   });
 }
 
+type DailySummaryRow = {
+  productId: string;
+  productName: string;
+  sentQty: number | null;
+  returnedQty: number | null;
+  soldQty: number;
+  revenue: number;
+};
+
 export async function getDailySummary(branchId: string, dateStr: string) {
   const { start, end } = dayRange(dateStr);
   const [sales, dispatches] = await Promise.all([
@@ -1704,52 +1713,46 @@ export async function getDailySummary(branchId: string, dateStr: string) {
     }),
   ]);
 
+  const round2 = (n: number) => Math.round(n * 100) / 100;
   let cashTotal = 0;
   let creditTotal = 0;
   let lossTotal = 0;
-  const breakdown = new Map<string, {
-    productName: string;
-    qtySold: number;
-    revenue: number;
-    sentQty: number;
-    returnedQty: number;
-    soldQty: number;
-  }>();
 
+  // Revenue comes from sale lines; LOSS rows carry product context but are
+  // never counted as sold units (that would double-report quantities).
+  const saleRows = new Map<string, { productName: string; revenue: number; saleQty: number }>();
   for (const sale of sales) {
     const amount = Number(sale.totalAmount);
     if (sale.paymentType === CanteenSalePaymentType.CASH) cashTotal += amount;
     else if (sale.paymentType === CanteenSalePaymentType.LOSS) lossTotal += amount;
     else creditTotal += amount;
 
-    // LOSS rows carry product context but are NOT sold units — counting them
-    // here would double-report quantities.
     if (sale.paymentType === CanteenSalePaymentType.LOSS) continue;
-
     for (const item of sale.items) {
-      const key = item.productId;
-      const rev = Number(item.unitPriceAtSale) * item.quantity;
-      const prev = breakdown.get(key) ?? {
-        productName: item.product.name,
-        qtySold: 0,
+      const prev = saleRows.get(item.productId) ?? {
+        productName: item.product?.name ?? item.productId,
         revenue: 0,
-        sentQty: 0,
-        returnedQty: 0,
-        soldQty: 0,
+        saleQty: 0,
       };
-      prev.qtySold += item.quantity;
-      prev.revenue += rev;
-      breakdown.set(key, prev);
+      prev.revenue += Number(item.unitPriceAtSale) * item.quantity;
+      prev.saleQty += item.quantity;
+      saleRows.set(item.productId, prev);
     }
   }
 
-  const dispatchTotals = { sentQty: 0, returnedQty: 0, soldQty: 0 };
+  // Sent/Returned/Sold come only from settled dispatches for this business date.
+  const dispatchRows = new Map<string, {
+    productName: string;
+    sentQty: number;
+    returnedQty: number;
+    soldQty: number;
+  }>();
+  const dispatchTotals = { sentQty: 0, returnedQty: 0, soldQty: 0, hasDispatchData: false };
   for (const dispatch of dispatches || []) {
+    dispatchTotals.hasDispatchData = true;
     for (const item of dispatch.items) {
-      const prev = breakdown.get(item.productId) ?? {
+      const prev = dispatchRows.get(item.productId) ?? {
         productName: item.product?.name ?? item.productId,
-        qtySold: 0,
-        revenue: 0,
         sentQty: 0,
         returnedQty: 0,
         soldQty: 0,
@@ -1757,21 +1760,48 @@ export async function getDailySummary(branchId: string, dateStr: string) {
       prev.sentQty += item.sentQty;
       prev.returnedQty += item.returnedQty;
       prev.soldQty += item.soldQty;
-      breakdown.set(item.productId, prev);
+      dispatchRows.set(item.productId, prev);
       dispatchTotals.sentQty += item.sentQty;
       dispatchTotals.returnedQty += item.returnedQty;
       dispatchTotals.soldQty += item.soldQty;
     }
   }
 
+  // Union of both sources. Dispatch stats win when present; legacy sale-only
+  // days expose null sent/returned but still report soldQty from sale lines.
+  const breakdown = new Map<string, DailySummaryRow>();
+  for (const [productId, row] of saleRows) {
+    breakdown.set(productId, {
+      productId,
+      productName: row.productName,
+      sentQty: null,
+      returnedQty: null,
+      soldQty: row.saleQty,
+      revenue: round2(row.revenue),
+    });
+  }
+  for (const [productId, row] of dispatchRows) {
+    const existing = breakdown.get(productId);
+    breakdown.set(productId, {
+      productId,
+      productName: row.productName || existing?.productName || productId,
+      sentQty: row.sentQty,
+      returnedQty: row.returnedQty,
+      soldQty: row.soldQty,
+      revenue: existing?.revenue ?? 0,
+    });
+  }
+
   return {
     date: dateStr,
-    totalSales: Math.round((cashTotal + creditTotal + lossTotal) * 100) / 100,
-    cashTotal,
-    creditTotal,
-    lossTotal,
+    totalSales: round2(cashTotal + creditTotal + lossTotal),
+    cashTotal: round2(cashTotal),
+    creditTotal: round2(creditTotal),
+    lossTotal: round2(lossTotal),
     saleCount: sales.length,
     dispatchTotals,
-    itemsSoldBreakdown: Array.from(breakdown.values()).sort((a, b) => b.revenue - a.revenue),
+    itemsSoldBreakdown: Array.from(breakdown.values()).sort(
+      (a, b) => b.revenue - a.revenue || b.soldQty - a.soldQty,
+    ),
   };
 }

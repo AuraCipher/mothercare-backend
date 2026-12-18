@@ -202,6 +202,40 @@ describe('Canteen routes', () => {
     expect(res.body.data.itemsSoldBreakdown).toHaveLength(1);
   });
 
+  test('GET /admin/canteen/summary returns merged dispatch and loss metrics', async () => {
+    mockCanteenStaffMembership();
+    prismaMock.canteenSale.findMany.mockResolvedValue([
+      {
+        paymentType: 'CASH',
+        totalAmount: 100,
+        items: [{ productId: 'p1', quantity: 2, unitPriceAtSale: 50, product: { name: 'Chips' } }],
+      },
+      { paymentType: 'LOSS', totalAmount: 20, items: [] },
+    ] as any);
+    prismaMock.canteenDailyDispatch.findMany.mockResolvedValue([
+      {
+        branchId,
+        businessDate: '2026-07-05',
+        status: 'SETTLED',
+        items: [{ productId: 'p1', sentQty: 5, returnedQty: 2, soldQty: 3, product: { name: 'Chips' } }],
+      },
+    ] as any);
+
+    const res = await request(app)
+      .get(`/admin/canteen/summary?branchId=${branchId}&date=2026-07-05`)
+      .set(staffToken);
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.lossTotal).toBe(20);
+    expect(res.body.data.totalSales).toBe(120);
+    expect(res.body.data.dispatchTotals).toEqual({
+      sentQty: 5, returnedQty: 2, soldQty: 3, hasDispatchData: true,
+    });
+    expect(res.body.data.itemsSoldBreakdown[0]).toEqual({
+      productId: 'p1', productName: 'Chips', sentQty: 5, returnedQty: 2, soldQty: 3, revenue: 100,
+    });
+  });
+
   test('PUT /admin/canteen/sales/dispatch stores sent/returned without touching stock', async () => {
     mockCanteenStaffMembership();
     prismaMock.canteenProduct.findMany.mockResolvedValue([
