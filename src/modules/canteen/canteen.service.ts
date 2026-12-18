@@ -7,7 +7,7 @@ import {
 } from '@prisma/client';
 import { prisma } from '../../lib/prisma';
 import { assertBranchCreditPerson, searchBranchTeachers } from './canteen-credit-rules';
-import { applyStockDelta, aggregateSaleItemQuantities, normalizeStock, totalStockUnits } from './canteen-stock';
+import { applyStockDelta, aggregateSaleItemQuantities, normalizeStock, totalStockUnits, unitsPerBoxOf } from './canteen-stock';
 
 function httpError(status: number, message: string): never {
   throw { status, message };
@@ -17,11 +17,13 @@ function money(n: number) {
   return new Prisma.Decimal(n);
 }
 
-/** Net supplier balance from purchase total and payment ledger. */
+/** Net supplier balance from purchase total, returns and payment ledger. */
 export function computeSupplierBalancesFromLedger(
   totalPurchased: number,
   payments: Array<{ direction: CanteenSupplierPaymentDirection; amount: Prisma.Decimal | number }>,
+  totalReturns = 0,
 ) {
+  const netPurchased = totalPurchased - totalReturns;
   const wePaid = payments
     .filter((p) => p.direction === CanteenSupplierPaymentDirection.WE_PAID_SUPPLIER)
     .reduce((sum, p) => sum + Number(p.amount), 0);
@@ -29,7 +31,7 @@ export function computeSupplierBalancesFromLedger(
     .filter((p) => p.direction === CanteenSupplierPaymentDirection.SUPPLIER_PAID_US)
     .reduce((sum, p) => sum + Number(p.amount), 0);
 
-  const netWeOwe = totalPurchased - wePaid + theyPaid;
+  const netWeOwe = netPurchased - wePaid + theyPaid;
   if (netWeOwe >= 0) {
     return { balanceOwedToSupplier: netWeOwe, balanceSupplierOwesUs: 0 };
   }
@@ -152,11 +154,16 @@ export async function listSuppliers(branchId: string) {
   if (suppliers.length === 0) return [];
 
   const supplierIds = suppliers.map((s) => s.id);
-  const [purchaseSums, payments] = await Promise.all([
+  const [purchaseSums, returnSums, payments] = await Promise.all([
     prisma.canteenRestockPurchase.groupBy({
       by: ['supplierId'],
       where: { branchId, supplierId: { in: supplierIds } },
       _sum: { totalCost: true },
+    }),
+    prisma.canteenSupplierReturn.groupBy({
+      by: ['supplierId'],
+      where: { branchId, supplierId: { in: supplierIds } },
+      _sum: { totalReturnAmount: true },
     }),
     prisma.canteenSupplierPayment.findMany({
       where: { supplierId: { in: supplierIds } },
@@ -165,6 +172,9 @@ export async function listSuppliers(branchId: string) {
 
   const purchasedBySupplier = new Map(
     purchaseSums.map((p) => [p.supplierId, Number(p._sum.totalCost ?? 0)]),
+  );
+  const returnsBySupplier = new Map(
+    returnSums.map((r) => [r.supplierId, Number(r._sum.totalReturnAmount ?? 0)]),
   );
   const paymentsBySupplier = new Map<string, typeof payments>();
   for (const payment of payments) {
@@ -177,8 +187,9 @@ export async function listSuppliers(branchId: string) {
 
   const result = suppliers.map((supplier) => {
     const totalPurchased = purchasedBySupplier.get(supplier.id) ?? 0;
+    const totalReturns = returnsBySupplier.get(supplier.id) ?? 0;
     const supplierPayments = paymentsBySupplier.get(supplier.id) ?? [];
-    const balances = computeSupplierBalancesFromLedger(totalPurchased, supplierPayments);
+    const balances = computeSupplierBalancesFromLedger(totalPurchased, supplierPayments, totalReturns);
 
     const storedOwed = Number(supplier.balanceOwedToSupplier);
     const storedOwesUs = Number(supplier.balanceSupplierOwesUs);
@@ -232,15 +243,17 @@ export async function listSupplierRestockPurchases(branchId: string, supplierId:
 
 export async function getSupplierDetail(branchId: string, supplierId: string) {
   const supplier = await getSupplier(branchId, supplierId);
-  const [purchases, payments] = await Promise.all([
+  const [purchases, payments, returns] = await Promise.all([
     listSupplierRestockPurchases(branchId, supplierId),
     listSupplierPayments(branchId, supplierId),
+    listSupplierReturns(branchId, supplierId),
   ]);
   const totalPurchased = purchases.reduce((sum, p) => sum + Number(p.totalCost), 0);
+  const totalReturns = returns.reduce((sum, r) => sum + Number(r.totalReturnAmount), 0);
   const totalPaid = payments
     .filter((p) => p.direction === CanteenSupplierPaymentDirection.WE_PAID_SUPPLIER)
     .reduce((sum, p) => sum + Number(p.amount), 0);
-  const balances = computeSupplierBalancesFromLedger(totalPurchased, payments);
+  const balances = computeSupplierBalancesFromLedger(totalPurchased, payments, totalReturns);
 
   const storedOwed = Number(supplier.balanceOwedToSupplier);
   const storedOwesUs = Number(supplier.balanceSupplierOwesUs);
@@ -262,13 +275,17 @@ export async function getSupplierDetail(branchId: string, supplierId: string) {
     supplier: currentSupplier,
     stats: {
       totalPurchased,
+      totalReturns,
+      netPurchased: totalPurchased - totalReturns,
       totalPaid,
       remainingOwed: balances.balanceOwedToSupplier,
       theyOweUs: balances.balanceSupplierOwesUs,
       purchaseCount: purchases.length,
+      returnCount: returns.length,
       paymentCount: payments.length,
     },
     purchases,
+    returns,
     payments,
   };
 }
@@ -405,6 +422,257 @@ export async function listSupplierPayments(branchId: string, supplierId: string)
     where: { supplierId },
     orderBy: { paidAt: 'desc' },
   });
+}
+
+// ─── Supplier returns ─────────────────────────────────────────────
+
+export async function listReturnReasons(branchId: string) {
+  return prisma.canteenReturnReason.findMany({
+    where: { branchId, isActive: true },
+    orderBy: { name: 'asc' },
+  });
+}
+
+export async function createOrActivateReturnReason(
+  branchId: string,
+  name: string,
+  createdById?: string,
+) {
+  const trimmed = normalizeName(name);
+  if (!trimmed) httpError(400, 'name is required');
+
+  const existing = await prisma.canteenReturnReason.findFirst({
+    where: { branchId, name: trimmed },
+  });
+  if (existing) {
+    if (!existing.isActive) {
+      return prisma.canteenReturnReason.update({
+        where: { id: existing.id },
+        data: { isActive: true },
+      });
+    }
+    httpError(409, `Return reason "${trimmed}" already exists`);
+  }
+
+  try {
+    return await prisma.canteenReturnReason.create({
+      data: { branchId, name: trimmed, createdById },
+    });
+  } catch (err: any) {
+    if (err?.code === 'P2002') httpError(409, `Return reason "${trimmed}" already exists`);
+    throw err;
+  }
+}
+
+type SupplierReturnItemInput = {
+  productId: string;
+  returnedBoxes: number;
+  returnedUnits: number;
+  unitCost: number;
+};
+
+async function resolveReturnReason(
+  tx: any,
+  branchId: string,
+  data: { reasonId?: string; reasonName?: string },
+  createdById?: string,
+) {
+  if (data.reasonId) {
+    const reason = await tx.canteenReturnReason.findFirst({
+      where: { id: data.reasonId, branchId, isActive: true },
+    });
+    if (!reason) httpError(400, 'Return reason not found');
+    return reason;
+  }
+
+  const name = normalizeName(data.reasonName || '');
+  if (!name) httpError(400, 'A return reason is required');
+  const existing = await tx.canteenReturnReason.findFirst({ where: { branchId, name } });
+  if (existing) {
+    if (!existing.isActive) {
+      return tx.canteenReturnReason.update({
+        where: { id: existing.id },
+        data: { isActive: true },
+      });
+    }
+    return existing;
+  }
+  try {
+    return await tx.canteenReturnReason.create({
+      data: { branchId, name, createdById },
+    });
+  } catch (err: any) {
+    if (err?.code === 'P2002') {
+      const raced = await tx.canteenReturnReason.findFirst({ where: { branchId, name } });
+      if (raced) return raced;
+    }
+    throw err;
+  }
+}
+
+export async function listSupplierReturns(branchId: string, supplierId: string) {
+  const supplier = await prisma.canteenSupplier.findFirst({ where: { id: supplierId, branchId } });
+  if (!supplier) httpError(404, 'Supplier not found');
+  return prisma.canteenSupplierReturn.findMany({
+    where: { branchId, supplierId },
+    include: {
+      items: { include: { product: true } },
+      reason: true,
+      createdBy: { select: { id: true, name: true } },
+    },
+    orderBy: { returnDate: 'desc' },
+  });
+}
+
+export async function findSettledReturnByIdempotencyKey(branchId: string, key: string) {
+  const record = await prisma.canteenSupplierReturn.findUnique({
+    where: { idempotencyKey: key },
+    include: {
+      items: { include: { product: true } },
+      reason: true,
+      createdBy: { select: { id: true, name: true } },
+    },
+  });
+  if (!record || record.branchId !== branchId) return null;
+  return record;
+}
+
+export async function createSupplierReturn(
+  branchId: string,
+  data: {
+    supplierId: string;
+    items: SupplierReturnItemInput[];
+    reasonId?: string;
+    reasonName?: string;
+    note?: string;
+    idempotencyKey?: string;
+  },
+  createdById?: string,
+) {
+  const idempotencyKey = data.idempotencyKey?.trim() || undefined;
+  if (idempotencyKey) {
+    const existing = await findSettledReturnByIdempotencyKey(branchId, idempotencyKey);
+    if (existing) return { replayed: true, returnRecord: existing };
+  }
+
+  if (!data.items?.length) httpError(400, 'At least one item is required');
+  const supplier = await prisma.canteenSupplier.findFirst({
+    where: { id: data.supplierId, branchId, isActive: true },
+  });
+  if (!supplier) httpError(404, 'Supplier not found');
+
+  const seen = new Set<string>();
+  for (const item of data.items) {
+    if (seen.has(item.productId)) httpError(400, 'Same product cannot appear twice — combine quantities');
+    seen.add(item.productId);
+    if (!Number.isInteger(item.returnedBoxes) || item.returnedBoxes < 0
+      || !Number.isInteger(item.returnedUnits) || item.returnedUnits < 0) {
+      httpError(400, 'Boxes and units must be whole numbers >= 0');
+    }
+    if (!Number.isFinite(item.unitCost) || item.unitCost < 0) {
+      httpError(400, 'Unit cost must be zero or positive');
+    }
+  }
+
+  const productIds = data.items.map((i) => i.productId);
+  const products = await prisma.canteenProduct.findMany({
+    where: { id: { in: productIds }, branchId, isActive: true },
+  });
+  if (products.length !== productIds.length) {
+    httpError(400, 'One or more products are invalid or inactive');
+  }
+  const productMap = new Map(products.map((p) => [p.id, p]));
+
+  const items = data.items.map((item) => {
+    const product = productMap.get(item.productId)!;
+    const upb = unitsPerBoxOf(product.unitsPerBox);
+    const quantity = item.returnedBoxes * upb + item.returnedUnits;
+    if (quantity <= 0) httpError(400, 'Return quantity must be greater than zero');
+    const available = totalStockUnits(product.stockBoxes, product.stockUnits, product.unitsPerBox);
+    if (available < quantity) {
+      httpError(400, `Only ${available} units available for ${product.name}; cannot return ${quantity}`);
+    }
+    return {
+      productId: item.productId,
+      returnedBoxes: item.returnedBoxes,
+      returnedUnits: item.returnedUnits,
+      quantity,
+      unitCost: item.unitCost,
+      lineTotal: Math.round(quantity * item.unitCost * 100) / 100,
+    };
+  });
+  const totalReturnAmount = Math.round(items.reduce((sum, i) => sum + i.lineTotal, 0) * 100) / 100;
+
+  try {
+    return await prisma.$transaction(async (tx) => {
+      const reason = await resolveReturnReason(tx, branchId, data, createdById);
+
+      let created;
+      try {
+        created = await tx.canteenSupplierReturn.create({
+          data: {
+            branchId,
+            supplierId: data.supplierId,
+            reasonId: reason.id,
+            reasonSnapshot: reason.name,
+            totalReturnAmount: money(totalReturnAmount),
+            note: data.note?.trim() || null,
+            idempotencyKey: idempotencyKey || null,
+            createdById,
+            items: {
+              create: items.map((i) => ({
+                productId: i.productId,
+                returnedBoxes: i.returnedBoxes,
+                returnedUnits: i.returnedUnits,
+                quantity: i.quantity,
+                unitCost: money(i.unitCost),
+                lineTotal: money(i.lineTotal),
+              })),
+            },
+          },
+          include: {
+            items: { include: { product: true } },
+            reason: true,
+            createdBy: { select: { id: true, name: true } },
+          },
+        });
+      } catch (err: any) {
+        if (err?.code === 'P2002' && String(err?.meta?.target || '').includes('idempotencyKey') && idempotencyKey) {
+          throw Object.assign(new Error('Duplicate idempotencyKey'), { replayConflict: true });
+        }
+        throw err;
+      }
+
+      // Single atomic stock deduction for the whole return.
+      await applySaleStockDeltas(
+        tx,
+        branchId,
+        items.map((i) => ({ productId: i.productId, quantity: i.quantity })),
+      );
+
+      // Lock supplier row, then apply payable -> credit overflow in one statement.
+      const locked = await tx.$queryRaw<{ balanceOwedToSupplier: unknown }[]>`
+        SELECT "balanceOwedToSupplier" FROM "canteen_suppliers"
+        WHERE "id" = ${data.supplierId} AND "branchId" = ${branchId}
+        FOR UPDATE
+      `;
+      if (!locked.length) httpError(404, 'Supplier not found');
+      await tx.$queryRaw`
+        UPDATE "canteen_suppliers"
+        SET "balanceOwedToSupplier" = GREATEST(0, "balanceOwedToSupplier" - ${totalReturnAmount}),
+            "balanceSupplierOwesUs" = "balanceSupplierOwesUs" + GREATEST(0, ${totalReturnAmount} - "balanceOwedToSupplier")
+        WHERE "id" = ${data.supplierId} AND "branchId" = ${branchId}
+      `;
+
+      return created;
+    });
+  } catch (err: any) {
+    if (err?.replayConflict && idempotencyKey) {
+      const existing = await findSettledReturnByIdempotencyKey(branchId, idempotencyKey);
+      if (existing) return { replayed: true, returnRecord: existing };
+    }
+    throw err;
+  }
 }
 
 // ─── Products ─────────────────────────────────────────────────────

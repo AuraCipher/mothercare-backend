@@ -53,6 +53,13 @@ describe('Canteen routes', () => {
     } as any);
     prismaMock.canteenDailyDispatchItem.deleteMany.mockResolvedValue({ count: 0 } as any);
     prismaMock.canteenDailyDispatchItem.createMany.mockResolvedValue({ count: 0 } as any);
+    (prismaMock.canteenSupplierReturn.groupBy as jest.Mock).mockResolvedValue([]);
+    prismaMock.canteenSupplierReturn.findMany.mockResolvedValue([]);
+    prismaMock.canteenSupplierReturn.findUnique.mockResolvedValue(null);
+    prismaMock.canteenReturnReason.findFirst.mockResolvedValue({
+      id: 'reason-1', branchId, name: 'Damaged', isActive: true,
+    } as any);
+    prismaMock.canteenSupplierReturn.create.mockResolvedValue({ id: 'ret-1', items: [] } as any);
   });
 
   test('GET /admin/canteen/products requires auth', async () => {
@@ -295,5 +302,94 @@ describe('Canteen routes', () => {
     expect(replay.status).toBe(200);
     expect(replay.body.replayed).toBe(true);
     expect(prismaMock.canteenSale.create).toHaveBeenCalledTimes(2);
+  });
+
+  test('GET /admin/canteen/return-reasons lists branch reasons', async () => {
+    mockCanteenStaffMembership();
+    prismaMock.canteenReturnReason.findMany.mockResolvedValue([
+      { id: 'reason-1', branchId, name: 'Damaged', isActive: true },
+    ] as any);
+
+    const res = await request(app)
+      .get(`/admin/canteen/return-reasons?branchId=${branchId}`)
+      .set(staffToken);
+
+    expect(res.status).toBe(200);
+    expect(res.body.data[0].name).toBe('Damaged');
+  });
+
+  test('POST /admin/canteen/supplier-returns creates once and replays an idempotent key', async () => {
+    mockCanteenStaffMembership();
+    prismaMock.canteenSupplier.findFirst.mockResolvedValue({
+      id: 'sup-1', branchId, isActive: true,
+    } as any);
+    prismaMock.canteenProduct.findMany.mockResolvedValue([
+      {
+        id: 'p1', name: 'Chips', unitPrice: { valueOf: () => 50 },
+        stockBoxes: 2, stockUnits: 0, unitsPerBox: 12, isActive: true,
+      },
+    ] as any);
+    (prismaMock.$queryRaw as any)
+      .mockResolvedValueOnce([{ unitsPerBox: 12 }])
+      .mockResolvedValueOnce([{ id: 'p1' }])
+      .mockResolvedValueOnce([{ balanceOwedToSupplier: { valueOf: () => 600 } }])
+      .mockResolvedValueOnce([]);
+
+    const body = {
+      supplierId: 'sup-1',
+      items: [{ productId: 'p1', returnedBoxes: 1, returnedUnits: 2, unitCost: 10 }],
+      reasonName: 'Damaged',
+      idempotencyKey: 'return-key-1',
+    };
+    const first = await request(app)
+      .post(`/admin/canteen/supplier-returns?branchId=${branchId}`)
+      .set(staffToken)
+      .send(body);
+
+    expect(first.status).toBe(201);
+    expect(prismaMock.canteenSupplierReturn.create).toHaveBeenCalledTimes(1);
+    const createArgs = (prismaMock.canteenSupplierReturn.create as jest.Mock).mock.calls[0][0];
+    expect(createArgs.data.reasonSnapshot).toBe('Damaged');
+    expect(createArgs.data.items.create[0]).toMatchObject({
+      returnedBoxes: 1, returnedUnits: 2, quantity: 14,
+    });
+
+    prismaMock.canteenSupplierReturn.findUnique.mockResolvedValue({
+      id: 'ret-1', branchId, items: [],
+    } as any);
+    const replay = await request(app)
+      .post(`/admin/canteen/supplier-returns?branchId=${branchId}`)
+      .set(staffToken)
+      .send(body);
+
+    expect(replay.status).toBe(200);
+    expect(replay.body.replayed).toBe(true);
+    expect(prismaMock.canteenSupplierReturn.create).toHaveBeenCalledTimes(1);
+  });
+
+  test('POST /admin/canteen/supplier-returns rejects insufficient stock', async () => {
+    mockCanteenStaffMembership();
+    prismaMock.canteenSupplier.findFirst.mockResolvedValue({
+      id: 'sup-1', branchId, isActive: true,
+    } as any);
+    prismaMock.canteenProduct.findMany.mockResolvedValue([
+      {
+        id: 'p1', name: 'Chips', unitPrice: { valueOf: () => 50 },
+        stockBoxes: 0, stockUnits: 0, unitsPerBox: 12, isActive: true,
+      },
+    ] as any);
+
+    const res = await request(app)
+      .post(`/admin/canteen/supplier-returns?branchId=${branchId}`)
+      .set(staffToken)
+      .send({
+        supplierId: 'sup-1',
+        items: [{ productId: 'p1', returnedBoxes: 1, returnedUnits: 0, unitCost: 10 }],
+        reasonName: 'Damaged',
+      });
+
+    expect(res.status).toBe(400);
+    expect(res.body.message).toContain('Only 0 units available for Chips');
+    expect(prismaMock.canteenSupplierReturn.create).not.toHaveBeenCalled();
   });
 });

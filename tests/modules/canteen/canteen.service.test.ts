@@ -22,6 +22,9 @@ describe('CanteenService', () => {
     } as any);
     prismaMock.canteenDailyDispatchItem.deleteMany.mockResolvedValue({ count: 0 } as any);
     prismaMock.canteenDailyDispatchItem.createMany.mockResolvedValue({ count: 0 } as any);
+    (prismaMock.canteenSupplierReturn.groupBy as jest.Mock).mockResolvedValue([]);
+    prismaMock.canteenSupplierReturn.findMany.mockResolvedValue([]);
+    prismaMock.canteenSupplierReturn.findUnique.mockResolvedValue(null);
   });
 
   describe('createCategory', () => {
@@ -551,6 +554,132 @@ describe('CanteenService', () => {
         soldQty: 3,
         revenue: 75,
       });
+    });
+  });
+
+  describe('supplier returns', () => {
+    function mockReturnSetup(stockBoxes = 2, stockUnits = 0) {
+      prismaMock.canteenSupplier.findFirst.mockResolvedValue({
+        id: 'sup-1', branchId, isActive: true,
+      } as any);
+      prismaMock.canteenProduct.findMany.mockResolvedValue([
+        {
+          id: 'p1', name: 'Chips', unitPrice: { valueOf: () => 50 },
+          stockBoxes, stockUnits, unitsPerBox: 12, isActive: true,
+        },
+      ] as any);
+      prismaMock.canteenReturnReason.findFirst.mockResolvedValue({
+        id: 'reason-1', branchId, name: 'Damaged', isActive: true,
+      } as any);
+      prismaMock.canteenSupplierReturn.create.mockResolvedValue({ id: 'ret-1', items: [] } as any);
+      (prismaMock.$queryRaw as any).mockResolvedValue([{ id: 'row-1', unitsPerBox: 12 }]);
+    }
+
+    test('reasons are branch-wide: auto-create, reactivate, and duplicate guard', async () => {
+      prismaMock.canteenReturnReason.findFirst.mockResolvedValueOnce(null);
+      prismaMock.canteenReturnReason.create.mockResolvedValue({
+        id: 'reason-new', branchId, name: 'Broken', isActive: true,
+      } as any);
+
+      const created = await canteenService.createOrActivateReturnReason(branchId, ' Broken ', 'user-1');
+      expect(created.id).toBe('reason-new');
+      expect(prismaMock.canteenReturnReason.create).toHaveBeenCalledWith({
+        data: { branchId, name: 'Broken', createdById: 'user-1' },
+      });
+
+      prismaMock.canteenReturnReason.findFirst.mockResolvedValueOnce({
+        id: 'reason-old', branchId, name: 'Old', isActive: false,
+      } as any);
+      prismaMock.canteenReturnReason.update.mockResolvedValue({ id: 'reason-old', isActive: true } as any);
+      const reactivated = await canteenService.createOrActivateReturnReason(branchId, 'Old');
+      expect(reactivated.isActive).toBe(true);
+      expect(prismaMock.canteenReturnReason.update).toHaveBeenCalledWith({
+        where: { id: 'reason-old' }, data: { isActive: true },
+      });
+
+      prismaMock.canteenReturnReason.findFirst.mockResolvedValueOnce({
+        id: 'reason-active', branchId, name: 'Active', isActive: true,
+      } as any);
+      await expect(canteenService.createOrActivateReturnReason(branchId, 'Active')).rejects.toMatchObject({ status: 409 });
+    });
+
+    test('computeSupplierBalancesFromLedger subtracts returns from purchases', () => {
+      expect(canteenService.computeSupplierBalancesFromLedger(1000, [
+        { direction: CanteenSupplierPaymentDirection.WE_PAID_SUPPLIER, amount: 400 },
+      ], 200)).toEqual({ balanceOwedToSupplier: 400, balanceSupplierOwesUs: 0 });
+
+      expect(canteenService.computeSupplierBalancesFromLedger(1000, [
+        { direction: CanteenSupplierPaymentDirection.WE_PAID_SUPPLIER, amount: 1200 },
+      ], 200)).toEqual({ balanceOwedToSupplier: 0, balanceSupplierOwesUs: 400 });
+    });
+
+    test('createSupplierReturn auto-creates a reason, deducts stock once and updates ledger', async () => {
+      mockReturnSetup();
+      prismaMock.canteenReturnReason.findFirst.mockResolvedValueOnce(null);
+      prismaMock.canteenReturnReason.create.mockResolvedValue({
+        id: 'reason-new', branchId, name: 'Damaged', isActive: true,
+      } as any);
+      (prismaMock.$queryRaw as any)
+        .mockResolvedValueOnce([{ unitsPerBox: 12 }])
+        .mockResolvedValueOnce([{ id: 'p1' }])
+        .mockResolvedValueOnce([{ balanceOwedToSupplier: { valueOf: () => 600 } }])
+        .mockResolvedValueOnce([]);
+
+      const result: any = await canteenService.createSupplierReturn(branchId, {
+        supplierId: 'sup-1',
+        items: [{ productId: 'p1', returnedBoxes: 1, returnedUnits: 2, unitCost: 10 }],
+        reasonName: 'Damaged',
+        idempotencyKey: 'return-key-1',
+      }, 'user-1');
+
+      expect(result.id).toBe('ret-1');
+      expect(prismaMock.canteenReturnReason.create).toHaveBeenCalledWith({
+        data: { branchId, name: 'Damaged', createdById: 'user-1' },
+      });
+      const createArgs = (prismaMock.canteenSupplierReturn.create as jest.Mock).mock.calls[0][0];
+      expect(createArgs.data.reasonSnapshot).toBe('Damaged');
+      expect(Number(createArgs.data.totalReturnAmount)).toBe(140);
+      expect(createArgs.data.items.create[0]).toMatchObject({
+        productId: 'p1', returnedBoxes: 1, returnedUnits: 2, quantity: 14,
+      });
+
+      // FOR UPDATE + one atomic decrement + supplier lock + balance update.
+      expect((prismaMock.$queryRaw as any).mock.calls).toHaveLength(4);
+      const balanceSql = (prismaMock.$queryRaw as any).mock.calls[3][0].join('');
+      expect(balanceSql).toContain('GREATEST(0, "balanceOwedToSupplier" -');
+      expect(balanceSql).toContain('"balanceSupplierOwesUs" + GREATEST(0,');
+    });
+
+    test('rejects returning more than available stock with a clean message', async () => {
+      mockReturnSetup(0, 1); // only 1 unit available
+      await expect(canteenService.createSupplierReturn(branchId, {
+        supplierId: 'sup-1',
+        items: [{ productId: 'p1', returnedBoxes: 1, returnedUnits: 0, unitCost: 10 }],
+        reasonName: 'Damaged',
+      }, 'user-1')).rejects.toMatchObject({
+        status: 400,
+        message: expect.stringContaining('Only 1 units available for Chips'),
+      });
+      expect(prismaMock.canteenSupplierReturn.create).not.toHaveBeenCalled();
+    });
+
+    test('idempotencyKey replay returns the first return without a second write', async () => {
+      mockReturnSetup();
+      prismaMock.canteenSupplierReturn.findUnique.mockResolvedValueOnce({
+        id: 'ret-1', branchId, items: [], reason: null,
+      } as any);
+
+      const result: any = await canteenService.createSupplierReturn(branchId, {
+        supplierId: 'sup-1',
+        items: [{ productId: 'p1', returnedBoxes: 0, returnedUnits: 2, unitCost: 10 }],
+        reasonName: 'Damaged',
+        idempotencyKey: 'replay-key',
+      }, 'user-1');
+
+      expect(result.replayed).toBe(true);
+      expect(result.returnRecord.id).toBe('ret-1');
+      expect(prismaMock.canteenSupplierReturn.create).not.toHaveBeenCalled();
+      expect(prismaMock.$queryRaw).not.toHaveBeenCalled();
     });
   });
 });

@@ -73,6 +73,54 @@ router.put('/sales/dispatch', requireCanteenSales, asyncHandler(async (req, res)
   res.json({ success: true, data });
 }));
 
+// Supplier returns — branch-wide reasons, shared across all suppliers.
+router.get('/return-reasons', requireCanteenSales, asyncHandler(async (req, res) => {
+  const data = await canteenService.listReturnReasons(getCanteenBranchId(req));
+  res.json({ success: true, data });
+}));
+
+router.post('/return-reasons', requireCanteenSales, asyncHandler(async (req, res) => {
+  const { name } = req.body;
+  if (!name?.trim()) {
+    res.status(400).json({ success: false, message: 'name is required' });
+    return;
+  }
+  const data = await canteenService.createOrActivateReturnReason(
+    getCanteenBranchId(req),
+    name,
+    getCanteenUserId(req),
+  );
+  res.status(201).json({ success: true, data });
+}));
+
+router.get('/suppliers/:id/returns', requireCanteenSales, asyncHandler(async (req, res) => {
+  const data = await canteenService.listSupplierReturns(getCanteenBranchId(req), req.params.id);
+  res.json({ success: true, data });
+}));
+
+router.post('/supplier-returns', requireCanteenSales, asyncHandler(async (req, res) => {
+  const { supplierId, items, reasonId, reasonName, note, idempotencyKey } = req.body;
+  const key = typeof idempotencyKey === 'string' ? idempotencyKey.trim() : undefined;
+  if (key !== undefined && (!key || key.length > 128)) {
+    res.status(400).json({ success: false, message: 'idempotencyKey must be a non-empty string up to 128 characters' });
+    return;
+  }
+  if (!supplierId || !Array.isArray(items)) {
+    res.status(400).json({ success: false, message: 'supplierId and items are required' });
+    return;
+  }
+  const data = await canteenService.createSupplierReturn(
+    getCanteenBranchId(req),
+    { supplierId, items, reasonId, reasonName, note, idempotencyKey: key },
+    getCanteenUserId(req),
+  );
+  if ((data as any)?.replayed) {
+    res.status(200).json({ success: true, data: (data as any).returnRecord, replayed: true });
+    return;
+  }
+  res.status(201).json({ success: true, data });
+}));
+
 router.get('/accounts', requireCanteenSales, asyncHandler(async (req, res) => {
   const data = await canteenService.listAccounts(getCanteenBranchId(req));
   res.json({ success: true, data });

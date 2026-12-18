@@ -503,6 +503,13 @@ function setupPrismaSuccessMocks() {
   } as any);
   prismaMock.canteenDailyDispatchItem.deleteMany.mockResolvedValue({ count: 0 } as any);
   prismaMock.canteenDailyDispatchItem.createMany.mockResolvedValue({ count: 0 } as any);
+  (prismaMock.canteenSupplierReturn.groupBy as jest.Mock).mockResolvedValue([]);
+  prismaMock.canteenSupplierReturn.findMany.mockResolvedValue([]);
+  prismaMock.canteenSupplierReturn.findUnique.mockResolvedValue(null);
+  prismaMock.canteenReturnReason.findFirst.mockResolvedValue({
+    id: 'reason-1', branchId, name: 'Damaged', isActive: true,
+  } as any);
+  prismaMock.canteenSupplierReturn.create.mockResolvedValue({ id: 'ret-1', items: [] } as any);
 }
 
 describe('Canteen integration routes', () => {
