@@ -487,6 +487,22 @@ function setupPrismaSuccessMocks() {
   } as any);
   prismaMock.group.findMany.mockResolvedValue([{ id: 'g1', name: 'Class 5', section: 'A' }] as any);
   prismaMock.branchMember.findMany.mockResolvedValue([]);
+
+  prismaMock.canteenDailyDispatch.findFirst.mockResolvedValue({
+    id: 'dispatch-1', branchId, businessDate: '2026-07-05', status: 'DRAFT', items: [],
+  } as any);
+  prismaMock.canteenDailyDispatch.findUnique.mockResolvedValue({
+    id: 'dispatch-1', branchId, businessDate: '2026-07-05', status: 'DRAFT', items: [],
+  } as any);
+  prismaMock.canteenDailyDispatch.findMany.mockResolvedValue([]);
+  prismaMock.canteenDailyDispatch.create.mockResolvedValue({
+    id: 'dispatch-1', branchId, businessDate: '2026-07-05', status: 'DRAFT', items: [],
+  } as any);
+  prismaMock.canteenDailyDispatch.update.mockResolvedValue({
+    id: 'dispatch-1', branchId, businessDate: '2026-07-05', status: 'SETTLED', items: [],
+  } as any);
+  prismaMock.canteenDailyDispatchItem.deleteMany.mockResolvedValue({ count: 0 } as any);
+  prismaMock.canteenDailyDispatchItem.createMany.mockResolvedValue({ count: 0 } as any);
 }
 
 describe('Canteen integration routes', () => {

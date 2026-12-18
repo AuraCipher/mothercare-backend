@@ -1,4 +1,5 @@
 import {
+  CanteenDailyDispatchStatus,
   CanteenPersonType,
   CanteenSalePaymentType,
   CanteenSupplierPaymentDirection,
@@ -916,7 +917,224 @@ export async function listCreditStudentClasses(branchId: string) {
 
 type SaleItemInput = { productId: string; quantity: number };
 
+type DispatchSaleItemInput = SaleItemInput & {
+  sentQty?: number;
+  returnedQty?: number;
+};
+
 type PricedSaleItem = { productId: string; quantity: number; unitPrice: number };
+
+type DispatchProduct = {
+  id: string;
+  name: string;
+  unitPrice: Prisma.Decimal;
+  stockBoxes: number;
+  stockUnits: number;
+  unitsPerBox: number | null;
+};
+
+type NormalizedDispatchLine = {
+  productId: string;
+  productName: string;
+  sentQty: number;
+  returnedQty: number;
+  soldQty: number;
+  unitPriceSnapshot: Prisma.Decimal;
+};
+
+function normalizeBusinessDate(value?: string): string {
+  const date = (value || '').trim() || new Date().toISOString().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) httpError(400, 'date must be YYYY-MM-DD');
+  dayRange(date); // rejects impossible dates such as 2026-02-31
+  return date;
+}
+
+async function loadDispatchProducts(
+  branchId: string,
+  productIds: string[],
+): Promise<Map<string, DispatchProduct>> {
+  if (productIds.length === 0) return new Map();
+  const products = await prisma.canteenProduct.findMany({
+    where: { branchId, id: { in: productIds }, isActive: true },
+  });
+  if (products.length !== productIds.length) {
+    httpError(400, 'One or more products are invalid or inactive');
+  }
+  return new Map(products.map((p) => [p.id, p as DispatchProduct]));
+}
+
+/**
+ * Shared validation for Step 1 (draft) and Step 2 (settlement). Never touches
+ * inventory — stock is deducted exactly once at settlement.
+ */
+function normalizeDispatchLines(
+  raw: Array<{ productId: string; sentQty?: number; returnedQty?: number; quantity?: number }>,
+  products: Map<string, DispatchProduct>,
+  enforceSoldEqualsQuantity: boolean,
+): NormalizedDispatchLine[] {
+  return raw.map((line) => {
+    const product = products.get(line.productId);
+    if (!product) httpError(400, 'One or more products are invalid or inactive');
+    // Legacy callers that only send `quantity` are treated as sent=quantity,
+    // returned=0 so the existing POS contract keeps working.
+    const sent = line.sentQty ?? line.quantity ?? 0;
+    const returned = line.returnedQty ?? 0;
+    if (!Number.isInteger(sent) || sent! < 0) {
+      httpError(400, 'sentQty must be a whole number >= 0');
+    }
+    if (!Number.isInteger(returned) || returned < 0) {
+      httpError(400, 'returnedQty must be a whole number >= 0');
+    }
+    if (returned > sent!) {
+      httpError(400, 'returnedQty cannot exceed sentQty');
+    }
+    const onHand = totalStockUnits(product.stockBoxes, product.stockUnits, product.unitsPerBox);
+    if (sent! > onHand) {
+      httpError(400, `Sent quantity exceeds available stock for ${product.name}`);
+    }
+    const soldQty = sent! - returned;
+    if (enforceSoldEqualsQuantity && line.quantity !== soldQty) {
+      httpError(400, 'quantity must equal sentQty - returnedQty');
+    }
+    return {
+      productId: product.id,
+      productName: product.name,
+      sentQty: sent!,
+      returnedQty: returned,
+      soldQty,
+      unitPriceSnapshot: product.unitPrice,
+    };
+  });
+}
+
+/** GET/PUT Step 1 — fetch (or create) the branch's DRAFT dispatch for a day. */
+export async function getDailyDispatch(branchId: string, dateStr?: string) {
+  const businessDate = normalizeBusinessDate(dateStr);
+  const existing = await prisma.canteenDailyDispatch.findFirst({
+    where: { branchId, businessDate, status: CanteenDailyDispatchStatus.DRAFT },
+    include: { items: { include: { product: true } } },
+    orderBy: { createdAt: 'desc' },
+  });
+  if (existing) return existing;
+  return prisma.canteenDailyDispatch.create({
+    data: { branchId, businessDate, status: CanteenDailyDispatchStatus.DRAFT },
+    include: { items: { include: { product: true } } },
+  });
+}
+
+/**
+ * PUT Step 1 — persist Sent / Returned / Sold without any stock mutation.
+ */
+export async function saveDailyDispatch(
+  branchId: string,
+  data: { date?: string; items: Array<{ productId: string; sentQty: number; returnedQty?: number }> },
+  createdById?: string,
+) {
+  const businessDate = normalizeBusinessDate(data.date);
+  const rawLines = Array.isArray(data.items) ? data.items : [];
+  const productIds = [...new Set(rawLines.map((l) => l.productId))];
+  const products = await loadDispatchProducts(branchId, productIds);
+  const lines = normalizeDispatchLines(rawLines, products, false);
+
+  return prisma.$transaction(async (tx) => {
+    let dispatch = await tx.canteenDailyDispatch.findFirst({
+      where: { branchId, businessDate, status: CanteenDailyDispatchStatus.DRAFT },
+    });
+    if (!dispatch) {
+      dispatch = await tx.canteenDailyDispatch.create({
+        data: { branchId, businessDate, status: CanteenDailyDispatchStatus.DRAFT, createdById },
+      });
+    }
+    if (!dispatch) httpError(500, 'Failed to create daily dispatch');
+    await tx.canteenDailyDispatchItem.deleteMany({ where: { dispatchId: dispatch.id } });
+    if (lines.length) {
+      await tx.canteenDailyDispatchItem.createMany({
+        data: lines.map((line) => ({
+          dispatchId: dispatch.id,
+          productId: line.productId,
+          sentQty: line.sentQty,
+          returnedQty: line.returnedQty,
+          soldQty: line.soldQty,
+          unitPriceSnapshot: line.unitPriceSnapshot,
+        })),
+      });
+    }
+    return tx.canteenDailyDispatch.findUnique({
+      where: { id: dispatch.id },
+      include: { items: { include: { product: true } } },
+    });
+  });
+}
+
+export async function findSettledDispatchByIdempotencyKey(branchId: string, key: string) {
+  const dispatch = await prisma.canteenDailyDispatch.findUnique({
+    where: { idempotencyKey: key },
+    include: { items: { include: { product: true } } },
+  });
+  if (!dispatch || dispatch.branchId !== branchId) return null;
+  return dispatch.status === CanteenDailyDispatchStatus.SETTLED ? dispatch : null;
+}
+
+/** Finalize the dispatch inside the sale transaction; claims the idempotency key. */
+async function finalizeDailyDispatch(
+  tx: any,
+  branchId: string,
+  data: {
+    businessDate: string;
+    dispatchId?: string;
+    idempotencyKey?: string;
+    cashAmount: number;
+    creditAmount: number;
+    lossAmount: number;
+    totalSalesAmount: number;
+    lines: NormalizedDispatchLine[];
+  },
+  createdById?: string,
+) {
+  let dispatch = data.dispatchId
+    ? await tx.canteenDailyDispatch.findFirst({ where: { id: data.dispatchId, branchId } })
+    : await tx.canteenDailyDispatch.findFirst({
+        where: { branchId, businessDate: data.businessDate, status: CanteenDailyDispatchStatus.DRAFT },
+      });
+  if (!dispatch) {
+    dispatch = await tx.canteenDailyDispatch.create({
+      data: {
+        branchId,
+        businessDate: data.businessDate,
+        status: CanteenDailyDispatchStatus.DRAFT,
+        createdById,
+      },
+    });
+  }
+  if (!dispatch) httpError(500, 'Failed to create daily dispatch');
+
+  const settled = await tx.canteenDailyDispatch.update({
+    where: { id: dispatch.id },
+    data: {
+      status: CanteenDailyDispatchStatus.SETTLED,
+      settledAt: new Date(),
+      cashAmount: money(data.cashAmount),
+      creditAmount: money(data.creditAmount),
+      lossAmount: money(data.lossAmount),
+      totalSalesAmount: money(data.totalSalesAmount),
+      idempotencyKey: data.idempotencyKey || null,
+    },
+  });
+  await tx.canteenDailyDispatchItem.deleteMany({ where: { dispatchId: dispatch.id } });
+  if (data.lines.length) {
+    await tx.canteenDailyDispatchItem.createMany({
+      data: data.lines.map((line) => ({
+        dispatchId: dispatch.id,
+        productId: line.productId,
+        sentQty: line.sentQty,
+        returnedQty: line.returnedQty,
+        soldQty: line.soldQty,
+        unitPriceSnapshot: line.unitPriceSnapshot,
+      })),
+    });
+  }
+  return settled;
+}
 
 /** Allocate whole units to cash first (in line order), remainder to credit. */
 export function splitSaleItemsByCashAmount(
@@ -1149,9 +1367,13 @@ type CreditAllocationInput = {
 export async function createSaleWithPaymentSplit(
   branchId: string,
   data: {
-    items: SaleItemInput[];
+    items: DispatchSaleItemInput[];
     cashAmount: number;
     creditAmount: number;
+    lossAmount?: number;
+    businessDate?: string;
+    dispatchId?: string;
+    idempotencyKey?: string;
     accountId?: string;
     personType?: CanteenPersonType;
     studentId?: string;
@@ -1160,45 +1382,53 @@ export async function createSaleWithPaymentSplit(
   },
   createdById?: string,
 ) {
-  if (!data.items.length) httpError(400, 'At least one item is required');
-  if (data.cashAmount < 0 || data.creditAmount < 0) {
-    httpError(400, 'Cash and credit amounts must be zero or positive');
+  const idempotencyKey = data.idempotencyKey?.trim() || undefined;
+  if (idempotencyKey) {
+    const settled = await findSettledDispatchByIdempotencyKey(branchId, idempotencyKey);
+    if (settled) {
+      return Object.assign([], { replayed: true, dispatch: settled }) as any;
+    }
   }
-  if (data.cashAmount === 0 && data.creditAmount === 0) {
-    httpError(400, 'Enter cash and/or credit amount');
+
+  if (!data.items.length) httpError(400, 'At least one item is required');
+  const cashAmount = data.cashAmount;
+  const creditAmount = data.creditAmount;
+  const lossAmount = data.lossAmount ?? 0;
+  if (!Number.isFinite(cashAmount) || !Number.isFinite(creditAmount) || !Number.isFinite(lossAmount)
+    || cashAmount < 0 || creditAmount < 0 || lossAmount < 0) {
+    httpError(400, 'Cash, credit and loss amounts must be zero or positive');
+  }
+  if (cashAmount === 0 && creditAmount === 0 && lossAmount === 0) {
+    httpError(400, 'Enter cash, credit and/or loss amount');
+  }
+
+  const businessDate = normalizeBusinessDate(data.businessDate);
+  const productIds = [...new Set(data.items.map((i) => i.productId))];
+  const products = await loadDispatchProducts(branchId, productIds);
+  const lines = normalizeDispatchLines(data.items, products, true);
+  const productMap = products as Map<string, any>;
+  const soldItems: SaleItemInput[] = lines
+    .filter((line) => line.soldQty > 0)
+    .map((line) => ({ productId: line.productId, quantity: line.soldQty }));
+
+  const allLineItems = buildPricedLineItems(soldItems, productMap);
+  const itemsTotal = lineItemsTotal(allLineItems);
+  const paymentTotal = Math.round((cashAmount + creditAmount + lossAmount) * 100) / 100;
+
+  if (Math.abs(itemsTotal - paymentTotal) > 0.02) {
+    httpError(400, `Cash + credit + loss (${paymentTotal}) must equal products total (${itemsTotal})`);
   }
 
   const allocations = data.creditAllocations?.filter((a) => a.amount > 0) ?? [];
-  if (data.creditAmount > 0) {
+  if (creditAmount > 0) {
     if (allocations.length > 0) {
       const allocTotal = allocations.reduce((sum, a) => sum + a.amount, 0);
-      if (Math.abs(allocTotal - data.creditAmount) > 0.02) {
-        httpError(400, `Credit allocations (${allocTotal}) must equal total credit (${data.creditAmount})`);
+      if (Math.abs(allocTotal - creditAmount) > 0.02) {
+        httpError(400, `Credit allocations (${allocTotal}) must equal total credit (${creditAmount})`);
       }
     } else if (!data.accountId && !data.personType) {
       httpError(400, 'Credit allocations or account/person is required for credit portion');
     }
-  }
-
-  const productIds = [...new Set(data.items.map((i) => i.productId))];
-  const products = await prisma.canteenProduct.findMany({
-    where: {
-      branchId,
-      id: { in: productIds },
-      isActive: true,
-    },
-  });
-  if (products.length !== productIds.length) {
-    httpError(400, 'One or more products are invalid or inactive');
-  }
-
-  const productMap = new Map(products.map((p) => [p.id, p]));
-  const allLineItems = buildPricedLineItems(data.items, productMap);
-  const itemsTotal = lineItemsTotal(allLineItems);
-  const paymentTotal = Math.round((data.cashAmount + data.creditAmount) * 100) / 100;
-
-  if (Math.abs(itemsTotal - paymentTotal) > 0.02) {
-    httpError(400, `Cash + credit (${paymentTotal}) must equal products total (${itemsTotal})`);
   }
 
   const pricedItems = allLineItems.map((li) => ({
@@ -1206,86 +1436,114 @@ export async function createSaleWithPaymentSplit(
     quantity: li.quantity,
     unitPrice: Number(li.unitPriceAtSale),
   }));
-  const { cashItems, creditItems } = splitSaleItemsByCashAmount(pricedItems, data.cashAmount);
+  const { cashItems, creditItems } = splitSaleItemsByCashAmount(pricedItems, cashAmount);
+  const cashLineItems = cashItems.length ? buildPricedLineItems(cashItems, productMap) : [];
+  const creditLineItems = creditItems.length ? buildPricedLineItems(creditItems, productMap) : [];
 
-  const cashLineItems = cashItems.length
-    ? buildPricedLineItems(cashItems, productMap)
-    : [];
-  const creditLineItems = creditItems.length
-    ? buildPricedLineItems(creditItems, productMap)
-    : [];
+  // Entered money is authoritative; whole units are attributed best-effort so
+  // every sold unit lands on exactly one cash/credit record. Stock is deducted
+  // ONCE at the end from `soldItems` (sent - returned), never in Step 1.
 
-  // The entered cash/credit amounts are the authoritative money values; product units are whole
-  // and usually cannot be summed to match them exactly (e.g. Rs 60 cash against units of 40+60).
-  // Units are therefore attributed to the cash/credit records on a best-effort basis — every unit
-  // still lands on exactly one record so stock and product reports stay complete — while each
-  // record stores the money that was actually entered.
+  try {
+    return await prisma.$transaction(async (tx) => {
+      // Claim the idempotency key before any writes so a race rolls back cleanly.
+      try {
+        await finalizeDailyDispatch(tx, branchId, {
+          businessDate,
+          dispatchId: data.dispatchId,
+          idempotencyKey,
+          cashAmount,
+          creditAmount,
+          lossAmount,
+          totalSalesAmount: paymentTotal,
+          lines,
+        }, createdById);
+      } catch (err: any) {
+        if (err?.code === 'P2002' && String(err?.meta?.target || '').includes('idempotencyKey') && idempotencyKey) {
+          throw Object.assign(new Error('Duplicate idempotencyKey'), { replayConflict: true });
+        }
+        throw err;
+      }
 
-  return prisma.$transaction(async (tx) => {
-    const sales = [];
+      const sales: any[] = [];
 
-    if (data.cashAmount > 0 || cashLineItems.length > 0) {
-      sales.push(await createSaleRecord(tx, branchId, {
-        paymentType: CanteenSalePaymentType.CASH,
-        lineItems: cashLineItems,
-        totalAmount: data.cashAmount,
-        canteenAccountId: null,
-      }, createdById));
-    }
+      if (cashAmount > 0 || cashLineItems.length > 0) {
+        sales.push(await createSaleRecord(tx, branchId, {
+          paymentType: CanteenSalePaymentType.CASH,
+          lineItems: cashLineItems,
+          totalAmount: cashAmount,
+          canteenAccountId: null,
+        }, createdById));
+      }
 
-    if (data.creditAmount > 0 || creditLineItems.length > 0) {
-      let creditPool = pricedItemsFromSaleInputs(creditItems, productMap);
+      if (creditAmount > 0) {
+        let creditPool = pricedItemsFromSaleInputs(creditItems, productMap);
 
-      if (allocations.length > 0 && data.creditAmount > 0) {
-        for (let i = 0; i < allocations.length; i++) {
-          const allocation = allocations[i];
-          // Units cannot be split mid-product, so the final allocation absorbs any leftover
-          // units — that keeps every credit unit attached to a sale record for reporting.
-          let taken: SaleItemInput[];
-          if (i === allocations.length - 1) {
-            taken = pricedItemsToSaleInputs(creditPool);
-            creditPool = [];
-          } else {
-            const split = splitPricedItemsByAmount(creditPool, allocation.amount);
-            taken = split.taken;
-            creditPool = split.remainder;
+        if (allocations.length > 0 && creditAmount > 0) {
+          for (let i = 0; i < allocations.length; i++) {
+            const allocation = allocations[i];
+            let taken: SaleItemInput[];
+            if (i === allocations.length - 1) {
+              taken = pricedItemsToSaleInputs(creditPool);
+              creditPool = [];
+            } else {
+              const split = splitPricedItemsByAmount(creditPool, allocation.amount);
+              taken = split.taken;
+              creditPool = split.remainder;
+            }
+            const takenLineItems = taken.length ? buildPricedLineItems(taken, productMap) : [];
+            const accountId = await resolveCreditAccountId(
+              tx,
+              branchId,
+              allocation.amount,
+              allocation,
+              createdById,
+            );
+            sales.push(await createSaleRecord(tx, branchId, {
+              paymentType: CanteenSalePaymentType.CREDIT,
+              lineItems: takenLineItems,
+              totalAmount: allocation.amount,
+              canteenAccountId: accountId,
+            }, createdById));
           }
-          const takenLineItems = taken.length ? buildPricedLineItems(taken, productMap) : [];
+        } else {
           const accountId = await resolveCreditAccountId(
             tx,
             branchId,
-            allocation.amount,
-            allocation,
+            creditAmount,
+            data,
             createdById,
           );
           sales.push(await createSaleRecord(tx, branchId, {
             paymentType: CanteenSalePaymentType.CREDIT,
-            lineItems: takenLineItems,
-            totalAmount: allocation.amount,
+            lineItems: creditLineItems,
+            totalAmount: creditAmount,
             canteenAccountId: accountId,
           }, createdById));
         }
-      } else {
-        const accountId = await resolveCreditAccountId(
-          tx,
-          branchId,
-          data.creditAmount,
-          data,
-          createdById,
-        );
+      }
+
+      if (lossAmount > 0) {
         sales.push(await createSaleRecord(tx, branchId, {
-          paymentType: CanteenSalePaymentType.CREDIT,
-          lineItems: creditLineItems,
-          totalAmount: data.creditAmount,
-          canteenAccountId: accountId,
+          paymentType: CanteenSalePaymentType.LOSS,
+          lineItems: allLineItems,
+          totalAmount: lossAmount,
+          canteenAccountId: null,
         }, createdById));
       }
+
+      // Single inventory deduction: ONLY soldQty, exactly once, never in Step 1.
+      if (soldItems.length) await applySaleStockDeltas(tx, branchId, soldItems);
+
+      return sales;
+    });
+  } catch (err: any) {
+    if (err?.replayConflict && idempotencyKey) {
+      const settled = await findSettledDispatchByIdempotencyKey(branchId, idempotencyKey);
+      if (settled) return Object.assign([], { replayed: true, dispatch: settled }) as any;
     }
-
-    await applySaleStockDeltas(tx, branchId, data.items);
-
-    return sales;
-  });
+    throw err;
+  }
 }
 
 export async function createSale(
@@ -1431,19 +1689,42 @@ export async function listSales(branchId: string, dateStr?: string) {
 
 export async function getDailySummary(branchId: string, dateStr: string) {
   const { start, end } = dayRange(dateStr);
-  const sales = await prisma.canteenSale.findMany({
-    where: { branchId, soldAt: { gte: start, lt: end } },
-    include: { items: { include: { product: true } } },
-  });
+  const [sales, dispatches] = await Promise.all([
+    prisma.canteenSale.findMany({
+      where: { branchId, soldAt: { gte: start, lt: end } },
+      include: { items: { include: { product: true } } },
+    }),
+    prisma.canteenDailyDispatch.findMany({
+      where: {
+        branchId,
+        businessDate: dateStr,
+        status: CanteenDailyDispatchStatus.SETTLED,
+      },
+      include: { items: { include: { product: true } } },
+    }),
+  ]);
 
   let cashTotal = 0;
   let creditTotal = 0;
-  const breakdown = new Map<string, { productName: string; qtySold: number; revenue: number }>();
+  let lossTotal = 0;
+  const breakdown = new Map<string, {
+    productName: string;
+    qtySold: number;
+    revenue: number;
+    sentQty: number;
+    returnedQty: number;
+    soldQty: number;
+  }>();
 
   for (const sale of sales) {
     const amount = Number(sale.totalAmount);
     if (sale.paymentType === CanteenSalePaymentType.CASH) cashTotal += amount;
+    else if (sale.paymentType === CanteenSalePaymentType.LOSS) lossTotal += amount;
     else creditTotal += amount;
+
+    // LOSS rows carry product context but are NOT sold units — counting them
+    // here would double-report quantities.
+    if (sale.paymentType === CanteenSalePaymentType.LOSS) continue;
 
     for (const item of sale.items) {
       const key = item.productId;
@@ -1452,6 +1733,9 @@ export async function getDailySummary(branchId: string, dateStr: string) {
         productName: item.product.name,
         qtySold: 0,
         revenue: 0,
+        sentQty: 0,
+        returnedQty: 0,
+        soldQty: 0,
       };
       prev.qtySold += item.quantity;
       prev.revenue += rev;
@@ -1459,12 +1743,35 @@ export async function getDailySummary(branchId: string, dateStr: string) {
     }
   }
 
+  const dispatchTotals = { sentQty: 0, returnedQty: 0, soldQty: 0 };
+  for (const dispatch of dispatches || []) {
+    for (const item of dispatch.items) {
+      const prev = breakdown.get(item.productId) ?? {
+        productName: item.product?.name ?? item.productId,
+        qtySold: 0,
+        revenue: 0,
+        sentQty: 0,
+        returnedQty: 0,
+        soldQty: 0,
+      };
+      prev.sentQty += item.sentQty;
+      prev.returnedQty += item.returnedQty;
+      prev.soldQty += item.soldQty;
+      breakdown.set(item.productId, prev);
+      dispatchTotals.sentQty += item.sentQty;
+      dispatchTotals.returnedQty += item.returnedQty;
+      dispatchTotals.soldQty += item.soldQty;
+    }
+  }
+
   return {
     date: dateStr,
-    totalSales: cashTotal + creditTotal,
+    totalSales: Math.round((cashTotal + creditTotal + lossTotal) * 100) / 100,
     cashTotal,
     creditTotal,
+    lossTotal,
     saleCount: sales.length,
+    dispatchTotals,
     itemsSoldBreakdown: Array.from(breakdown.values()).sort((a, b) => b.revenue - a.revenue),
   };
 }

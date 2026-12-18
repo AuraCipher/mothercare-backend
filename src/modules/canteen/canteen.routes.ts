@@ -50,6 +50,29 @@ router.get('/credit-classes', requireCanteenSales, asyncHandler(async (req, res)
   res.json({ success: true, data });
 }));
 
+// Step 1 — Sent vs. Returned draft. No inventory is touched here.
+router.get('/sales/dispatch', requireCanteenSales, asyncHandler(async (req, res) => {
+  const data = await canteenService.getDailyDispatch(
+    getCanteenBranchId(req),
+    req.query.date as string | undefined,
+  );
+  res.json({ success: true, data });
+}));
+
+router.put('/sales/dispatch', requireCanteenSales, asyncHandler(async (req, res) => {
+  const { date, items } = req.body;
+  if (!Array.isArray(items)) {
+    res.status(400).json({ success: false, message: 'items must be an array' });
+    return;
+  }
+  const data = await canteenService.saveDailyDispatch(
+    getCanteenBranchId(req),
+    { date, items },
+    getCanteenUserId(req),
+  );
+  res.json({ success: true, data });
+}));
+
 router.get('/accounts', requireCanteenSales, asyncHandler(async (req, res) => {
   const data = await canteenService.listAccounts(getCanteenBranchId(req));
   res.json({ success: true, data });
@@ -87,16 +110,39 @@ router.post('/sales', requireCanteenSales, asyncHandler(async (req, res) => {
     userId,
     cashAmount,
     creditAmount,
+    lossAmount,
+    businessDate,
+    dispatchId,
+    idempotencyKey,
     creditAllocations,
   } = req.body;
 
-  if (cashAmount != null || creditAmount != null) {
+  // Idempotent replay: a settled dispatch with this key is returned verbatim,
+  // never re-deducted from stock or re-charged to credit accounts.
+  const key = typeof idempotencyKey === 'string' ? idempotencyKey.trim() : undefined;
+  if (key !== undefined && (!key || key.length > 128)) {
+    res.status(400).json({ success: false, message: 'idempotencyKey must be a non-empty string up to 128 characters' });
+    return;
+  }
+  if (key) {
+    const replay = await canteenService.findSettledDispatchByIdempotencyKey(branchId, key);
+    if (replay) {
+      res.status(200).json({ success: true, data: replay, replayed: true });
+      return;
+    }
+  }
+
+  if (cashAmount != null || creditAmount != null || lossAmount != null || businessDate != null) {
     const data = await canteenService.createSaleWithPaymentSplit(
       branchId,
       {
         items: items || [],
         cashAmount: Number(cashAmount) || 0,
         creditAmount: Number(creditAmount) || 0,
+        lossAmount: lossAmount == null ? 0 : Number(lossAmount),
+        businessDate: businessDate || undefined,
+        dispatchId: dispatchId || undefined,
+        idempotencyKey: key,
         accountId,
         personType,
         studentId,
@@ -105,12 +151,16 @@ router.post('/sales', requireCanteenSales, asyncHandler(async (req, res) => {
       },
       getCanteenUserId(req),
     );
+    if ((data as any)?.replayed) {
+      res.status(200).json({ success: true, data: (data as any).dispatch, replayed: true });
+      return;
+    }
     res.status(201).json({ success: true, data });
     return;
   }
 
   if (!paymentType || !Object.values(CanteenSalePaymentType).includes(paymentType)) {
-    res.status(400).json({ success: false, message: 'paymentType must be CASH or CREDIT' });
+    res.status(400).json({ success: false, message: 'paymentType must be CASH, CREDIT, or LOSS' });
     return;
   }
   const data = await canteenService.createSale(

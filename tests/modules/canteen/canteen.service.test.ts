@@ -8,6 +8,20 @@ describe('CanteenService', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     prismaMock.$transaction.mockImplementation(async (fn: any) => fn(prismaMock));
+    prismaMock.canteenDailyDispatch.findFirst.mockResolvedValue({
+      id: 'dispatch-1', branchId, businessDate: '2026-07-05', status: 'DRAFT', items: [],
+    } as any);
+    prismaMock.canteenDailyDispatch.create.mockResolvedValue({
+      id: 'dispatch-1', branchId, businessDate: '2026-07-05', status: 'DRAFT', items: [],
+    } as any);
+    prismaMock.canteenDailyDispatch.update.mockResolvedValue({
+      id: 'dispatch-1', branchId, businessDate: '2026-07-05', status: 'SETTLED', items: [],
+    } as any);
+    prismaMock.canteenDailyDispatch.findUnique.mockResolvedValue({
+      id: 'dispatch-1', branchId, businessDate: '2026-07-05', status: 'DRAFT', items: [],
+    } as any);
+    prismaMock.canteenDailyDispatchItem.deleteMany.mockResolvedValue({ count: 0 } as any);
+    prismaMock.canteenDailyDispatchItem.createMany.mockResolvedValue({ count: 0 } as any);
   });
 
   describe('createCategory', () => {
@@ -376,6 +390,131 @@ describe('CanteenService', () => {
       expect(saleCreateArgs(0).data.paymentType).toBe('CASH');
       expect(Number(saleCreateArgs(0).data.totalAmount)).toBe(100);
       expect(prismaMock.canteenAccount.update).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('sent / returned dispatch snapshot', () => {
+    function mockSingleProduct() {
+      prismaMock.canteenProduct.findMany.mockResolvedValue([
+        { id: 'p1', name: 'Chips', unitPrice: { valueOf: () => 50 }, stockBoxes: 0, stockUnits: 10, unitsPerBox: 1, isActive: true },
+      ] as any);
+    }
+
+    test('saves sentQty/returnedQty/soldQty without touching product inventory', async () => {
+      mockSingleProduct();
+      await canteenService.saveDailyDispatch(
+        branchId,
+        { date: '2026-07-05', items: [{ productId: 'p1', sentQty: 5, returnedQty: 2 }] },
+        'user-1',
+      );
+
+      expect(prismaMock.canteenDailyDispatchItem.createMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: [expect.objectContaining({ productId: 'p1', sentQty: 5, returnedQty: 2, soldQty: 3 })],
+        }),
+      );
+      expect(prismaMock.$queryRaw).not.toHaveBeenCalled();
+      expect(prismaMock.canteenProduct.update).not.toHaveBeenCalled();
+    });
+
+    test('rejects a line where returned exceeds sent', async () => {
+      mockSingleProduct();
+      await expect(
+        canteenService.saveDailyDispatch(
+          branchId,
+          { date: '2026-07-05', items: [{ productId: 'p1', sentQty: 2, returnedQty: 3 }] },
+          'user-1',
+        ),
+      ).rejects.toMatchObject({ status: 400 });
+      expect(prismaMock.canteenDailyDispatchItem.createMany).not.toHaveBeenCalled();
+    });
+
+    test('settlement stores loss and deducts soldQty exactly once', async () => {
+      mockSingleProduct();
+      prismaMock.canteenSale.create.mockResolvedValue({ id: 'sale-1' } as any);
+      prismaMock.$queryRaw.mockResolvedValue([{ id: 'row-1', unitsPerBox: 1 }] as any);
+
+      const sales = await canteenService.createSaleWithPaymentSplit(
+        branchId,
+        {
+          items: [{ productId: 'p1', sentQty: 5, returnedQty: 2, quantity: 3 }],
+          cashAmount: 100,
+          creditAmount: 0,
+          lossAmount: 50,
+          businessDate: '2026-07-05',
+          idempotencyKey: 'key-1',
+        },
+        'user-1',
+      );
+
+      expect(sales).toHaveLength(2); // CASH + LOSS
+      const types = (prismaMock.canteenSale.create as jest.Mock).mock.calls
+        .map((call) => call[0].data.paymentType);
+      expect(types).toEqual(['CASH', 'LOSS']);
+
+      const update = (prismaMock.canteenDailyDispatch.update as jest.Mock).mock.calls[0][0];
+      expect(update.data.status).toBe('SETTLED');
+      expect(Number(update.data.lossAmount)).toBe(50);
+      expect(Number(update.data.totalSalesAmount)).toBe(150);
+      const itemCreate = (prismaMock.canteenDailyDispatchItem.createMany as jest.Mock).mock.calls[0][0];
+      expect(itemCreate.data[0]).toMatchObject({ sentQty: 5, returnedQty: 2, soldQty: 3 });
+
+      // FOR UPDATE + one atomic decrement, for ONE product and ONLY soldQty.
+      expect(prismaMock.$queryRaw).toHaveBeenCalledTimes(2);
+      expect(prismaMock.canteenProduct.update).not.toHaveBeenCalled();
+    });
+
+    test('idempotencyKey replay returns the settled dispatch without a second write', async () => {
+      mockSingleProduct();
+      prismaMock.canteenSale.create.mockResolvedValue({ id: 'sale-1' } as any);
+      prismaMock.$queryRaw.mockResolvedValue([{ id: 'row-1', unitsPerBox: 1 }] as any);
+      prismaMock.canteenDailyDispatch.findUnique
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({
+          id: 'dispatch-1', branchId, status: 'SETTLED', items: [],
+        } as any);
+
+      const data = {
+        items: [{ productId: 'p1', sentQty: 4, returnedQty: 1, quantity: 3 }],
+        cashAmount: 150,
+        creditAmount: 0,
+        businessDate: '2026-07-05',
+        idempotencyKey: 'replay-key',
+      };
+      const first = await canteenService.createSaleWithPaymentSplit(branchId, data as any, 'user-1');
+      const replay = await canteenService.createSaleWithPaymentSplit(branchId, data as any, 'user-1');
+
+      expect(first).toHaveLength(1);
+      expect((replay as any).replayed).toBe(true);
+      expect((replay as any).dispatch.status).toBe('SETTLED');
+      expect(prismaMock.canteenSale.create).toHaveBeenCalledTimes(1);
+      expect(prismaMock.$queryRaw).toHaveBeenCalledTimes(2);
+    });
+
+    test('getDailySummary includes lossTotal and sent/returned/sold totals', async () => {
+      prismaMock.canteenSale.findMany.mockResolvedValue([
+        {
+          paymentType: 'CASH',
+          totalAmount: 100,
+          items: [{ productId: 'p1', quantity: 2, unitPriceAtSale: 50, product: { name: 'Chips' } }],
+        },
+        { paymentType: 'LOSS', totalAmount: 20, items: [] },
+      ] as any);
+      prismaMock.canteenDailyDispatch.findMany.mockResolvedValue([
+        {
+          branchId,
+          businessDate: '2026-07-05',
+          status: 'SETTLED',
+          items: [{ productId: 'p1', sentQty: 5, returnedQty: 2, soldQty: 3, product: { name: 'Chips' } }],
+        },
+      ] as any);
+
+      const summary = await canteenService.getDailySummary(branchId, '2026-07-05');
+
+      expect(summary.lossTotal).toBe(20);
+      expect(summary.totalSales).toBe(120);
+      expect(summary.dispatchTotals).toEqual({ sentQty: 5, returnedQty: 2, soldQty: 3 });
+      expect(summary.itemsSoldBreakdown[0]).toMatchObject({ sentQty: 5, returnedQty: 2, soldQty: 3, qtySold: 2 });
     });
   });
 });

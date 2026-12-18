@@ -123,6 +123,12 @@ jest.mock('@prisma/client', () => ({
   CanteenSalePaymentType: {
     CASH: 'CASH',
     CREDIT: 'CREDIT',
+    LOSS: 'LOSS',
+  },
+
+  CanteenDailyDispatchStatus: {
+    DRAFT: 'DRAFT',
+    SETTLED: 'SETTLED',
   },
 
   StaffModule: {
