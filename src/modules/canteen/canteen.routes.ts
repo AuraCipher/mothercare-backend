@@ -233,6 +233,12 @@ router.get('/summary', requireCanteenSales, asyncHandler(async (req, res) => {
   res.json({ success: true, data });
 }));
 
+router.get('/summary/range', requireCanteenSales, asyncHandler(async (req, res) => {
+  const days = Number(req.query.days) || 30;
+  const data = await canteenService.getRangeSummary(getCanteenBranchId(req), days);
+  res.json({ success: true, data });
+}));
+
 // ─── Admin-only catalog & ledger ──────────────────────────────────
 
 router.use(requireCanteenAdmin);

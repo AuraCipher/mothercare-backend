@@ -2073,3 +2073,39 @@ export async function getDailySummary(branchId: string, dateStr: string) {
     ),
   };
 }
+
+/** Rolling totals for the N days ending today (inclusive), same money rules as the daily summary. */
+export async function getRangeSummary(branchId: string, days: number) {
+  const count = Number.isFinite(days) && days > 0 ? Math.min(Math.floor(days), 365) : 30;
+  const toDate = new Date().toISOString().slice(0, 10);
+  const { end } = dayRange(toDate);
+  const from = new Date(end);
+  from.setUTCDate(from.getUTCDate() - count);
+
+  const sales = await prisma.canteenSale.findMany({
+    where: { branchId, soldAt: { gte: from, lt: end } },
+    select: { totalAmount: true, paymentType: true },
+  });
+
+  const round2 = (n: number) => Math.round(n * 100) / 100;
+  let cashTotal = 0;
+  let creditTotal = 0;
+  let lossTotal = 0;
+  for (const sale of sales) {
+    const amount = Number(sale.totalAmount);
+    if (sale.paymentType === CanteenSalePaymentType.CASH) cashTotal += amount;
+    else if (sale.paymentType === CanteenSalePaymentType.LOSS) lossTotal += amount;
+    else creditTotal += amount;
+  }
+
+  return {
+    days: count,
+    fromDate: from.toISOString().slice(0, 10),
+    toDate,
+    totalSales: round2(cashTotal + creditTotal + lossTotal),
+    cashTotal: round2(cashTotal),
+    creditTotal: round2(creditTotal),
+    lossTotal: round2(lossTotal),
+    saleCount: sales.length,
+  };
+}

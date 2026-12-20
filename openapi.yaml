@@ -5115,6 +5115,79 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorEnvelope"
+  '/admin/canteen/return-reasons':
+    get:
+      tags: [Canteen]
+      summary: GET /admin/canteen/return-reasons
+      operationId: get_admin_canteen_return_reasons
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/branchId"
+        - $ref: "#/components/parameters/academicYearId"
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GenericDataListResponse"
+        '400':
+          description: Validation or business rule error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        '401':
+          description: Missing or invalid JWT
+        '403':
+          description: Forbidden — role or module permission
+        '404':
+          description: Resource not found
+        '422':
+          description: Zod validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+    post:
+      tags: [Canteen]
+      summary: POST /admin/canteen/return-reasons
+      operationId: post_admin_canteen_return_reasons
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/branchId"
+        - $ref: "#/components/parameters/academicYearId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/JsonObjectRequest"
+      responses:
+        '201':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GenericDataResponse"
+        '400':
+          description: Validation or business rule error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        '401':
+          description: Missing or invalid JWT
+        '403':
+          description: Forbidden — role or module permission
+        '404':
+          description: Resource not found
+        '422':
+          description: Zod validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
   '/admin/canteen/sales':
     post:
       tags: [Canteen]
@@ -5188,6 +5261,79 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorEnvelope"
+  '/admin/canteen/sales/dispatch':
+    get:
+      tags: [Canteen]
+      summary: GET /admin/canteen/sales/dispatch
+      operationId: get_admin_canteen_sales_dispatch
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/branchId"
+        - $ref: "#/components/parameters/academicYearId"
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GenericDataListResponse"
+        '400':
+          description: Validation or business rule error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        '401':
+          description: Missing or invalid JWT
+        '403':
+          description: Forbidden — role or module permission
+        '404':
+          description: Resource not found
+        '422':
+          description: Zod validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+    put:
+      tags: [Canteen]
+      summary: PUT /admin/canteen/sales/dispatch
+      operationId: put_admin_canteen_sales_dispatch
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/branchId"
+        - $ref: "#/components/parameters/academicYearId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/JsonObjectRequest"
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GenericDataResponse"
+        '400':
+          description: Validation or business rule error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        '401':
+          description: Missing or invalid JWT
+        '403':
+          description: Forbidden — role or module permission
+        '404':
+          description: Resource not found
+        '422':
+          description: Zod validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
   '/admin/canteen/summary':
     get:
       tags: [Canteen]
@@ -5204,6 +5350,80 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/GenericDataListResponse"
+        '400':
+          description: Validation or business rule error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        '401':
+          description: Missing or invalid JWT
+        '403':
+          description: Forbidden — role or module permission
+        '404':
+          description: Resource not found
+        '422':
+          description: Zod validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+  '/admin/canteen/summary/range':
+    get:
+      tags: [Canteen]
+      summary: GET /admin/canteen/summary/range
+      operationId: get_admin_canteen_summary_range
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/branchId"
+        - $ref: "#/components/parameters/academicYearId"
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GenericDataListResponse"
+        '400':
+          description: Validation or business rule error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        '401':
+          description: Missing or invalid JWT
+        '403':
+          description: Forbidden — role or module permission
+        '404':
+          description: Resource not found
+        '422':
+          description: Zod validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+  '/admin/canteen/supplier-returns':
+    post:
+      tags: [Canteen]
+      summary: POST /admin/canteen/supplier-returns
+      operationId: post_admin_canteen_supplier_returns
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/branchId"
+        - $ref: "#/components/parameters/academicYearId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/JsonObjectRequest"
+      responses:
+        '201':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GenericDataResponse"
         '400':
           description: Validation or business rule error
           content:
@@ -5458,6 +5678,43 @@ paths:
       tags: [Canteen]
       summary: GET /admin/canteen/suppliers/{id}/restock-purchases
       operationId: get_admin_canteen_suppliers_id_restock_purchases
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GenericDataResponse"
+        '400':
+          description: Validation or business rule error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        '401':
+          description: Missing or invalid JWT
+        '403':
+          description: Forbidden — role or module permission
+        '404':
+          description: Resource not found
+        '422':
+          description: Zod validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+  '/admin/canteen/suppliers/{id}/returns':
+    get:
+      tags: [Canteen]
+      summary: GET /admin/canteen/suppliers/{id}/returns
+      operationId: get_admin_canteen_suppliers_id_returns
       security: [{ bearerAuth: [] }]
       parameters:
         - name: id
@@ -9263,6 +9520,49 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorEnvelope"
+  '/admin/runs/{runId}/carry':
+    patch:
+      tags: [Admin ERP]
+      summary: PATCH /admin/runs/{runId}/carry
+      operationId: patch_admin_runs_runId_carry
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: runId
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/JsonObjectRequest"
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GenericDataResponse"
+        '400':
+          description: Validation or business rule error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        '401':
+          description: Missing or invalid JWT
+        '403':
+          description: Forbidden — role or module permission
+        '404':
+          description: Resource not found
+        '422':
+          description: Zod validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
   '/admin/runs/{runId}/publish':
     post:
       tags: [Admin ERP]
@@ -10072,6 +10372,42 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/GenericDataResponse"
+        '400':
+          description: Validation or business rule error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        '401':
+          description: Missing or invalid JWT
+        '403':
+          description: Forbidden — role or module permission
+        '404':
+          description: Resource not found
+        '422':
+          description: Zod validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+    delete:
+      tags: [Staff RBAC]
+      summary: DELETE /admin/staff/{userId}
+      operationId: delete_admin_staff_userId
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
         '400':
           description: Validation or business rule error
           content:
@@ -11761,6 +12097,43 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorEnvelope"
+  '/admin/students/{id}/deactivate':
+    post:
+      tags: [Admin ERP]
+      summary: POST /admin/students/{id}/deactivate
+      operationId: post_admin_students_id_deactivate
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '201':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GenericDataResponse"
+        '400':
+          description: Validation or business rule error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        '401':
+          description: Missing or invalid JWT
+        '403':
+          description: Forbidden — role or module permission
+        '404':
+          description: Resource not found
+        '422':
+          description: Zod validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
   '/admin/students/{id}/emergency-contact':
     post:
       tags: [Admin ERP]
@@ -12126,6 +12499,43 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/MessageResponse"
+        '400':
+          description: Validation or business rule error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        '401':
+          description: Missing or invalid JWT
+        '403':
+          description: Forbidden — role or module permission
+        '404':
+          description: Resource not found
+        '422':
+          description: Zod validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+  '/admin/students/{id}/reactivate':
+    post:
+      tags: [Admin ERP]
+      summary: POST /admin/students/{id}/reactivate
+      operationId: post_admin_students_id_reactivate
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '201':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GenericDataResponse"
         '400':
           description: Validation or business rule error
           content:

@@ -209,6 +209,36 @@ describe('Canteen routes', () => {
     expect(res.body.data.itemsSoldBreakdown).toHaveLength(1);
   });
 
+  test('GET /admin/canteen/summary/range returns rolling 30-day totals', async () => {
+    mockCanteenStaffMembership();
+    prismaMock.canteenSale.findMany.mockResolvedValue([
+      { paymentType: 'CASH', totalAmount: 100 },
+      { paymentType: 'CREDIT', totalAmount: 40 },
+      { paymentType: 'LOSS', totalAmount: 10 },
+    ] as any);
+
+    const res = await request(app)
+      .get(`/admin/canteen/summary/range?branchId=${branchId}&days=30`)
+      .set(staffToken);
+
+    expect(res.status).toBe(200);
+    expect(res.body.data).toMatchObject({
+      days: 30,
+      totalSales: 150,
+      cashTotal: 100,
+      creditTotal: 40,
+      lossTotal: 10,
+      saleCount: 3,
+    });
+
+    const call = prismaMock.canteenSale.findMany.mock.calls[0][0] as any;
+    const soldAt = call?.where?.soldAt as { gte: Date; lt: Date };
+    const windowDays = Math.round(
+      (soldAt.lt.getTime() - soldAt.gte.getTime()) / 86_400_000,
+    );
+    expect(windowDays).toBe(30);
+  });
+
   test('GET /admin/canteen/summary returns merged dispatch and loss metrics', async () => {
     mockCanteenStaffMembership();
     prismaMock.canteenSale.findMany.mockResolvedValue([
