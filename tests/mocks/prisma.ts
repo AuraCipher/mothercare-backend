@@ -182,5 +182,7 @@ jest.mock('@prisma/client', () => ({
       toString() { return String(this.value); }
       [Symbol.toPrimitive]() { return this.value; }
     },
+    // Returns the raw list so tests can assert each id is a separate SQL param.
+    join: (values: unknown[]) => values,
   },
 }));

@@ -120,4 +120,55 @@ describe('Stationary integration routes', () => {
     expect(prismaMock.stationaryProduct.update).toHaveBeenCalled();
     expect(res.body.success).toBe(true);
   });
+
+  test('POST /admin/fees/stationary/assign passes multiple product ids as separate SQL params', async () => {
+    prismaMock.studentFee.findUnique.mockResolvedValue({
+      id: 'sf-1',
+      studentId: 's-1',
+      academicYearId: ayId,
+      netAmount: 20000,
+      paidAmount: 0,
+      student: { id: 's-1', familyId: 'fam-1', academicYearId: ayId },
+    } as any);
+    prismaMock.academicYear.findUnique.mockResolvedValue({ id: ayId, branchId } as any);
+    prismaMock.stationaryProduct.findMany.mockResolvedValue([
+      {
+        id: 'p-1', branchId, name: 'Pencil', unitPrice: 500,
+        stockBundles: 0, stockUnits: 20, unitsPerBundle: null,
+        category: { id: 'c-1', name: 'Tools' },
+      },
+      {
+        id: 'p-2', branchId, name: 'Notebook', unitPrice: 1000,
+        stockBundles: 0, stockUnits: 20, unitsPerBundle: null,
+        category: { id: 'c-1', name: 'Tools' },
+      },
+    ] as any);
+    (prismaMock.$queryRaw as any).mockResolvedValueOnce([
+      { id: 'p-1', stockBundles: 0, stockUnits: 20, unitsPerBundle: null },
+      { id: 'p-2', stockBundles: 0, stockUnits: 20, unitsPerBundle: null },
+    ]);
+    prismaMock.studentStationaryRecord.create.mockResolvedValue({ id: 'rec-1' } as any);
+    prismaMock.studentStationaryRecordItem.create.mockResolvedValue({ id: 'item-1' } as any);
+    prismaMock.feeExtraItem.aggregate.mockResolvedValue({ _sum: { amount: 3000 } } as any);
+    prismaMock.studentFee.update.mockResolvedValue({ id: 'sf-1', status: 'UNPAID' } as any);
+
+    const res = await request(app)
+      .post(`/admin/fees/stationary/assign?branchId=${branchId}&academicYearId=${ayId}`)
+      .set('Authorization', adminToken)
+      .send({
+        studentId: 's-1',
+        studentFeeId: 'sf-1',
+        items: [
+          { productId: 'p-1', quantity: 2 },
+          { productId: 'p-2', quantity: 3 },
+        ],
+      });
+
+    expect(res.status).toBe(201);
+    const params = (prismaMock.$queryRaw as jest.Mock).mock.calls
+      .flatMap((call) => call.slice(1))
+      .flat();
+    expect(params).toContain('p-1');
+    expect(params).toContain('p-2');
+  });
 });

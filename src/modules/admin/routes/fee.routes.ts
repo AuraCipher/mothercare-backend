@@ -1,4 +1,5 @@
 import { Router, Request, Response, NextFunction } from 'express';
+import { Prisma } from '@prisma/client';
 import { prisma } from '../../../lib/prisma';
 import { logAudit, diffFields } from '../../../services/audit.service';
 import { resolveAcademicYearId, requireScope } from '../utils/scope-context';
@@ -4162,7 +4163,7 @@ router.post('/fees/stationary/assign', asyncHandler(async (req: Request, res: Re
     const lockedRows = await tx.$queryRaw<{ id: string; stockBundles: number; stockUnits: number; unitsPerBundle: unknown }[]>`
       SELECT "id", "stockBundles", "stockUnits", "unitsPerBundle"
       FROM "stationary_products"
-      WHERE "id" IN (${productIds.join(',')}) AND "branchId" = ${scope.branchId} AND "isActive" = true
+      WHERE "id" IN (${Prisma.join(productIds)}) AND "branchId" = ${scope.branchId} AND "isActive" = true
       FOR UPDATE
     `;
     if (lockedRows.length !== productIds.length) {
