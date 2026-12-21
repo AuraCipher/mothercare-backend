@@ -59,6 +59,15 @@ const SUBJECTS = [
   { name: 'Computer Science', code: 'CSC' },
 ];
 
+const FEE_HEADS = [
+  { name: 'Tuition Fee', category: 'MONTHLY', description: 'Monthly tuition fee' },
+  { name: 'Transport Fee', category: 'MONTHLY', description: 'School transport' },
+  { name: 'Lab Fee', category: 'MONTHLY', description: 'Science and computer labs' },
+  { name: 'Library Fee', category: 'MONTHLY', description: 'Library membership' },
+  { name: 'Exam Fee', category: 'TERM', description: 'Midterm and final examinations' },
+  { name: 'Admission Fee', category: 'ONE_TIME', description: 'One-time admission charge' },
+];
+
 const CANTEEN_CATEGORIES = ['Snacks', 'Beverages'];
 const CANTEEN_SUPPLIER = 'Daily Supplies Co.';
 const CANTEEN_PRODUCTS = [
@@ -546,6 +555,25 @@ async function ensureStationary(branchId: string, createdById: string) {
   return { categories: categories.length, products: products.length };
 }
 
+async function ensureFeeHeads() {
+  let created = 0;
+  for (const head of FEE_HEADS) {
+    const existing = await prisma.feeHead.findFirst({ where: { name: head.name } });
+    if (existing) continue;
+    await prisma.feeHead.create({
+      data: {
+        name: head.name,
+        category: head.category,
+        description: head.description,
+        isOptional: false,
+        isActive: true,
+      },
+    });
+    created++;
+  }
+  return { total: FEE_HEADS.length, created };
+}
+
 async function ensureChatBootstrap(branchId: string, academicYearId: string) {
   try {
     await getOrCreateBranchChatSettings(branchId);
@@ -592,6 +620,9 @@ async function main() {
   const stationary = await ensureStationary(branch.id, admin.id);
   console.log(`   Canteen: ${canteen.categories} categories, ${canteen.products} products`);
   console.log(`   Stationary: ${stationary.categories} categories, ${stationary.products} products`);
+
+  const feeHeads = await ensureFeeHeads();
+  console.log(`   Fee heads: ${feeHeads.total} (${feeHeads.created} new)`);
 
   await ensureChatBootstrap(branch.id, academicYear.id);
 
