@@ -11051,6 +11051,79 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorEnvelope"
+  '/admin/stationary/return-reasons':
+    get:
+      tags: [Admin ERP]
+      summary: GET /admin/stationary/return-reasons
+      operationId: get_admin_stationary_return_reasons
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/branchId"
+        - $ref: "#/components/parameters/academicYearId"
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GenericDataListResponse"
+        '400':
+          description: Validation or business rule error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        '401':
+          description: Missing or invalid JWT
+        '403':
+          description: Forbidden — role or module permission
+        '404':
+          description: Resource not found
+        '422':
+          description: Zod validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+    post:
+      tags: [Admin ERP]
+      summary: POST /admin/stationary/return-reasons
+      operationId: post_admin_stationary_return_reasons
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/branchId"
+        - $ref: "#/components/parameters/academicYearId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/JsonObjectRequest"
+      responses:
+        '201':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GenericDataResponse"
+        '400':
+          description: Validation or business rule error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        '401':
+          description: Missing or invalid JWT
+        '403':
+          description: Forbidden — role or module permission
+        '404':
+          description: Resource not found
+        '422':
+          description: Zod validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
   '/admin/stationary/sales-records':
     get:
       tags: [Admin ERP]
@@ -11067,6 +11140,46 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/GenericDataListResponse"
+        '400':
+          description: Validation or business rule error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        '401':
+          description: Missing or invalid JWT
+        '403':
+          description: Forbidden — role or module permission
+        '404':
+          description: Resource not found
+        '422':
+          description: Zod validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+  '/admin/stationary/supplier-returns':
+    post:
+      tags: [Admin ERP]
+      summary: POST /admin/stationary/supplier-returns
+      operationId: post_admin_stationary_supplier_returns
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/branchId"
+        - $ref: "#/components/parameters/academicYearId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/JsonObjectRequest"
+      responses:
+        '201':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GenericDataResponse"
         '400':
           description: Validation or business rule error
           content:
@@ -11321,6 +11434,43 @@ paths:
       tags: [Admin ERP]
       summary: GET /admin/stationary/suppliers/{id}/restock-purchases
       operationId: get_admin_stationary_suppliers_id_restock_purchases
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GenericDataResponse"
+        '400':
+          description: Validation or business rule error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        '401':
+          description: Missing or invalid JWT
+        '403':
+          description: Forbidden — role or module permission
+        '404':
+          description: Resource not found
+        '422':
+          description: Zod validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+  '/admin/stationary/suppliers/{id}/returns':
+    get:
+      tags: [Admin ERP]
+      summary: GET /admin/stationary/suppliers/{id}/returns
+      operationId: get_admin_stationary_suppliers_id_returns
       security: [{ bearerAuth: [] }]
       parameters:
         - name: id

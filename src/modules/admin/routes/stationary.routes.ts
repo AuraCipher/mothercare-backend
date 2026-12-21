@@ -1,5 +1,5 @@
 import { Router, Request, Response, NextFunction } from 'express';
-import { StationaryStockMovementType, StationarySupplierPaymentDirection } from '@prisma/client';
+import { Prisma, StationaryStockMovementType, StationarySupplierPaymentDirection } from '@prisma/client';
 import { prisma } from '../../../lib/prisma';
 
 const router = Router();
@@ -15,6 +15,284 @@ function resolveBranchId(req: Request): string {
     || ((req as any).user?.branchIds?.length === 1 ? (req as any).user.branchIds[0] : undefined);
   if (!branchId) throw { status: 400, message: 'branchId is required' };
   return branchId;
+}
+
+// ─── Supplier returns ─────────────────────────────────────────────────────
+
+const round2 = (n: number) => Math.round(n * 100) / 100;
+const money = (n: number) => new Prisma.Decimal(n);
+const unitsPerBundleOf = (value?: number | null) => (value != null && value > 0 ? value : 1);
+
+function totalStockUnits(p: { stockBundles: number; stockUnits: number; unitsPerBundle?: number | null }) {
+  return p.stockBundles * unitsPerBundleOf(p.unitsPerBundle) + p.stockUnits;
+}
+
+function computeSupplierBalancesFromLedger(
+  totalPurchased: number,
+  payments: Array<{ direction: StationarySupplierPaymentDirection; amount: Prisma.Decimal | number }>,
+  totalReturns = 0,
+) {
+  const netPurchased = totalPurchased - totalReturns;
+  const wePaid = payments
+    .filter((p) => p.direction === StationarySupplierPaymentDirection.WE_PAID_SUPPLIER)
+    .reduce((s, p) => s + Number(p.amount), 0);
+  const theyPaid = payments
+    .filter((p) => p.direction === StationarySupplierPaymentDirection.SUPPLIER_PAID_US)
+    .reduce((s, p) => s + Number(p.amount), 0);
+  const netWeOwe = netPurchased - wePaid + theyPaid;
+  if (netWeOwe >= 0) return { balanceOwedToSupplier: netWeOwe, balanceSupplierOwesUs: 0 };
+  return { balanceOwedToSupplier: 0, balanceSupplierOwesUs: -netWeOwe };
+}
+
+async function listReturnReasons(branchId: string) {
+  return prisma.stationaryReturnReason.findMany({
+    where: { branchId, isActive: true },
+    orderBy: { name: 'asc' },
+  });
+}
+
+async function createOrActivateReturnReason(branchId: string, name: string, createdById?: string) {
+  const trimmed = String(name || '').trim();
+  if (!trimmed) throw { status: 400, message: 'name is required' };
+  const existing = await prisma.stationaryReturnReason.findFirst({ where: { branchId, name: trimmed } });
+  if (existing) {
+    if (!existing.isActive) {
+      return prisma.stationaryReturnReason.update({ where: { id: existing.id }, data: { isActive: true } });
+    }
+    throw { status: 409, message: `Return reason "${trimmed}" already exists` };
+  }
+  try {
+    return await prisma.stationaryReturnReason.create({
+      data: { branchId, name: trimmed, createdById },
+    });
+  } catch (err: any) {
+    if (err?.code === 'P2002') {
+      const raced = await prisma.stationaryReturnReason.findFirst({ where: { branchId, name: trimmed } });
+      if (raced) return raced;
+    }
+    throw err;
+  }
+}
+
+async function resolveReturnReason(
+  tx: any,
+  branchId: string,
+  data: { reasonId?: string; reasonName?: string },
+  createdById?: string,
+) {
+  if (data.reasonId) {
+    const reason = await tx.stationaryReturnReason.findFirst({
+      where: { id: data.reasonId, branchId, isActive: true },
+    });
+    if (!reason) throw { status: 400, message: 'Return reason not found' };
+    return reason;
+  }
+  const name = String(data.reasonName || '').trim();
+  if (!name) throw { status: 400, message: 'A return reason is required' };
+  const existing = await tx.stationaryReturnReason.findFirst({ where: { branchId, name } });
+  if (existing) {
+    if (!existing.isActive) {
+      return tx.stationaryReturnReason.update({ where: { id: existing.id }, data: { isActive: true } });
+    }
+    return existing;
+  }
+  try {
+    return await tx.stationaryReturnReason.create({ data: { branchId, name, createdById } });
+  } catch (err: any) {
+    if (err?.code === 'P2002') {
+      const raced = await tx.stationaryReturnReason.findFirst({ where: { branchId, name } });
+      if (raced) return raced;
+    }
+    throw err;
+  }
+}
+
+async function listSupplierReturns(branchId: string, supplierId: string) {
+  const supplier = await prisma.stationarySupplier.findFirst({ where: { id: supplierId, branchId } });
+  if (!supplier) throw { status: 404, message: 'Supplier not found' };
+  return prisma.stationarySupplierReturn.findMany({
+    where: { branchId, supplierId },
+    include: {
+      items: { include: { product: true } },
+      reason: true,
+      createdBy: { select: { id: true, name: true } },
+    },
+    orderBy: { returnDate: 'desc' },
+  });
+}
+
+async function findSettledReturnByIdempotencyKey(branchId: string, key: string) {
+  const record = await prisma.stationarySupplierReturn.findUnique({
+    where: { idempotencyKey: key },
+    include: {
+      items: { include: { product: true } },
+      reason: true,
+      createdBy: { select: { id: true, name: true } },
+    },
+  });
+  return record && record.branchId === branchId ? record : null;
+}
+
+async function applyReturnStockDeltas(
+  tx: any,
+  branchId: string,
+  items: Array<{ productId: string; quantity: number }>,
+) {
+  const aggregated = new Map<string, number>();
+  for (const item of items) {
+    aggregated.set(item.productId, (aggregated.get(item.productId) || 0) + item.quantity);
+  }
+  for (const [productId, qty] of aggregated) {
+    const upbResult = await tx.$queryRaw<{ unitsPerBundle: number }[]>`
+      SELECT "unitsPerBundle" FROM "stationary_products"
+      WHERE "id" = ${productId} AND "branchId" = ${branchId} AND "isActive" = true
+      FOR UPDATE`;
+    if (!upbResult.length) throw { status: 400, message: 'Product not found in this branch' };
+    const upb = Math.max(1, Number(upbResult[0].unitsPerBundle || 1));
+    const dec = await tx.$queryRaw<{ id: string }[]>`
+      UPDATE "stationary_products"
+      SET "stockBundles" = (("stockBundles" * ${upb} + "stockUnits" - ${qty}) / ${upb}),
+          "stockUnits" = (("stockBundles" * ${upb} + "stockUnits" - ${qty}) % ${upb})
+      WHERE "id" = ${productId}
+        AND ("stockBundles" * ${upb} + "stockUnits") >= ${qty}
+      RETURNING "id"`;
+    if (!dec.length) throw { status: 400, message: 'Insufficient stock' };
+  }
+}
+
+type SupplierReturnItemInput = {
+  productId: string;
+  returnedBundles: number;
+  returnedUnits: number;
+  unitCost: number;
+};
+
+async function createSupplierReturn(
+  branchId: string,
+  data: {
+    supplierId: string;
+    items: SupplierReturnItemInput[];
+    reasonId?: string;
+    reasonName?: string;
+    note?: string;
+    idempotencyKey?: string;
+  },
+  createdById?: string,
+) {
+  const idempotencyKey = typeof data.idempotencyKey === 'string' ? data.idempotencyKey.trim() : undefined;
+  if (idempotencyKey) {
+    const existing = await findSettledReturnByIdempotencyKey(branchId, idempotencyKey);
+    if (existing) return { replayed: true, returnRecord: existing };
+  }
+
+  if (!data.items?.length) throw { status: 400, message: 'At least one item is required' };
+  const supplier = await prisma.stationarySupplier.findFirst({
+    where: { id: data.supplierId, branchId, isActive: true },
+  });
+  if (!supplier) throw { status: 404, message: 'Supplier not found' };
+
+  const seen = new Set<string>();
+  for (const item of data.items) {
+    if (seen.has(item.productId)) throw { status: 400, message: 'Same product cannot appear twice — combine quantities' };
+    seen.add(item.productId);
+    if (!Number.isInteger(item.returnedBundles) || item.returnedBundles < 0 ||
+        !Number.isInteger(item.returnedUnits) || item.returnedUnits < 0) {
+      throw { status: 400, message: 'Bundles and units must be whole numbers >= 0' };
+    }
+    if (!Number.isFinite(item.unitCost) || item.unitCost < 0) {
+      throw { status: 400, message: 'Unit cost must be zero or positive' };
+    }
+  }
+
+  const productIds = data.items.map((i) => i.productId);
+  const products = await prisma.stationaryProduct.findMany({
+    where: { id: { in: productIds }, branchId, isActive: true },
+  });
+  if (products.length !== productIds.length) {
+    throw { status: 400, message: 'One or more products are invalid or inactive' };
+  }
+  const productMap = new Map(products.map((p) => [p.id, p]));
+  const items = data.items.map((item) => {
+    const product = productMap.get(item.productId)!;
+    const upb = unitsPerBundleOf(product.unitsPerBundle);
+    const quantity = item.returnedBundles * upb + item.returnedUnits;
+    if (quantity <= 0) throw { status: 400, message: 'Return quantity must be greater than zero' };
+    const available = totalStockUnits(product);
+    if (available < quantity) {
+      throw { status: 400, message: `Only ${available} units available for ${product.name}; cannot return ${quantity}` };
+    }
+    return {
+      productId: item.productId,
+      returnedBundles: item.returnedBundles,
+      returnedUnits: item.returnedUnits,
+      quantity,
+      unitCost: item.unitCost,
+      lineTotal: round2(quantity * item.unitCost),
+    };
+  });
+  const totalReturnAmount = round2(items.reduce((sum, i) => sum + i.lineTotal, 0));
+
+  try {
+    return await prisma.$transaction(async (tx) => {
+      const reason = await resolveReturnReason(tx, branchId, data, createdById);
+      let created;
+      try {
+        created = await tx.stationarySupplierReturn.create({
+          data: {
+            branchId,
+            supplierId: data.supplierId,
+            reasonId: reason.id,
+            reasonSnapshot: reason.name,
+            totalReturnAmount: money(totalReturnAmount),
+            note: data.note?.trim() || null,
+            idempotencyKey: idempotencyKey || null,
+            createdById,
+            items: {
+              create: items.map((i) => ({
+                productId: i.productId,
+                returnedBundles: i.returnedBundles,
+                returnedUnits: i.returnedUnits,
+                quantity: i.quantity,
+                unitCost: money(i.unitCost),
+                lineTotal: money(i.lineTotal),
+              })),
+            },
+          },
+          include: {
+            items: { include: { product: true } },
+            reason: true,
+            createdBy: { select: { id: true, name: true } },
+          },
+        });
+      } catch (err: any) {
+        if (err?.code === 'P2002' && String(err?.meta?.target || '').includes('idempotencyKey') && idempotencyKey) {
+          throw Object.assign(new Error('Duplicate idempotencyKey'), { replayConflict: true });
+        }
+        throw err;
+      }
+
+      await applyReturnStockDeltas(tx, branchId, items);
+
+      const locked = await tx.$queryRaw<{ balanceOwedToSupplier: unknown }[]>`
+        SELECT "balanceOwedToSupplier" FROM "stationary_suppliers"
+        WHERE "id" = ${data.supplierId} AND "branchId" = ${branchId}
+        FOR UPDATE`;
+      if (!locked.length) throw { status: 404, message: 'Supplier not found' };
+      await tx.$queryRaw`
+        UPDATE "stationary_suppliers"
+        SET "balanceOwedToSupplier" = GREATEST(0, "balanceOwedToSupplier" - ${totalReturnAmount}),
+            "balanceSupplierOwesUs" = "balanceSupplierOwesUs" + GREATEST(0, ${totalReturnAmount} - "balanceOwedToSupplier")
+        WHERE "id" = ${data.supplierId} AND "branchId" = ${branchId}`;
+
+      return created;
+    });
+  } catch (err: any) {
+    if (err?.replayConflict && idempotencyKey) {
+      const existing = await findSettledReturnByIdempotencyKey(branchId, idempotencyKey);
+      if (existing) return { replayed: true, returnRecord: existing };
+    }
+    throw err;
+  }
 }
 
 router.get('/stationary/categories', asyncHandler(async (req, res) => {
@@ -59,6 +337,52 @@ router.get('/stationary/suppliers', asyncHandler(async (req, res) => {
   res.json({ success: true, data });
 }));
 
+// Supplier returns — branch-wide reasons, shared across all stationary suppliers.
+router.get('/stationary/return-reasons', asyncHandler(async (req, res) => {
+  const data = await listReturnReasons(resolveBranchId(req));
+  res.json({ success: true, data });
+}));
+
+router.post('/stationary/return-reasons', asyncHandler(async (req, res) => {
+  const branchId = resolveBranchId(req);
+  const name = String(req.body?.name || '').trim();
+  if (!name) {
+    res.status(400).json({ success: false, message: 'name is required' });
+    return;
+  }
+  const data = await createOrActivateReturnReason(branchId, name, (req as any).user?.id);
+  res.status(201).json({ success: true, data });
+}));
+
+router.get('/stationary/suppliers/:id/returns', asyncHandler(async (req, res) => {
+  const data = await listSupplierReturns(resolveBranchId(req), req.params.id);
+  res.json({ success: true, data });
+}));
+
+router.post('/stationary/supplier-returns', asyncHandler(async (req, res) => {
+  const branchId = resolveBranchId(req);
+  const { supplierId, items, reasonId, reasonName, note, idempotencyKey } = req.body;
+  const key = typeof idempotencyKey === 'string' ? idempotencyKey.trim() : undefined;
+  if (key !== undefined && (!key || key.length > 128)) {
+    res.status(400).json({ success: false, message: 'idempotencyKey must be a non-empty string up to 128 characters' });
+    return;
+  }
+  if (!supplierId || !Array.isArray(items)) {
+    res.status(400).json({ success: false, message: 'supplierId and items are required' });
+    return;
+  }
+  const data = await createSupplierReturn(
+    branchId,
+    { supplierId, items, reasonId, reasonName, note, idempotencyKey: key },
+    (req as any).user?.id,
+  );
+  if ((data as any)?.replayed) {
+    res.status(200).json({ success: true, data: (data as any).returnRecord, replayed: true });
+    return;
+  }
+  res.status(201).json({ success: true, data });
+}));
+
 router.get('/stationary/suppliers/:id', asyncHandler(async (req, res) => {
   const branchId = resolveBranchId(req);
   const detail = req.query.detail === 'true';
@@ -71,7 +395,7 @@ router.get('/stationary/suppliers/:id', asyncHandler(async (req, res) => {
     return;
   }
 
-  const [purchases, payments] = await Promise.all([
+  const [purchases, payments, returns] = await Promise.all([
     prisma.stationaryRestockPurchase.findMany({
       where: { branchId, supplierId: supplier.id },
       include: {
@@ -85,31 +409,50 @@ router.get('/stationary/suppliers/:id', asyncHandler(async (req, res) => {
       include: { createdBy: { select: { name: true } } },
       orderBy: { paidAt: 'desc' },
     }),
+    listSupplierReturns(branchId, supplier.id),
   ]);
 
   const totalPurchased = purchases.reduce((s, p) => s + Number(p.totalCost), 0);
+  const totalReturns = returns.reduce((s, r) => s + Number(r.totalReturnAmount), 0);
   const totalPaid = payments
     .filter((p) => p.direction === StationarySupplierPaymentDirection.WE_PAID_SUPPLIER)
     .reduce((s, p) => s + Number(p.amount), 0);
   const theyPaidUs = payments
     .filter((p) => p.direction === StationarySupplierPaymentDirection.SUPPLIER_PAID_US)
     .reduce((s, p) => s + Number(p.amount), 0);
+  const balances = computeSupplierBalancesFromLedger(totalPurchased, payments, totalReturns);
+
+  let currentSupplier = supplier;
+  if (Math.abs(Number(supplier.balanceOwedToSupplier) - balances.balanceOwedToSupplier) > 0.009 ||
+      Math.abs(Number(supplier.balanceSupplierOwesUs) - balances.balanceSupplierOwesUs) > 0.009) {
+    currentSupplier = await prisma.stationarySupplier.update({
+      where: { id: supplier.id },
+      data: {
+        balanceOwedToSupplier: money(balances.balanceOwedToSupplier),
+        balanceSupplierOwesUs: money(balances.balanceSupplierOwesUs),
+      },
+    });
+  }
 
   res.json({
     success: true,
     data: {
-      supplier,
+      supplier: currentSupplier,
       stats: {
         totalPurchased,
+        totalReturns,
+        netPurchased: totalPurchased - totalReturns,
         totalPaid,
-        remainingOwed: Number(supplier.balanceOwedToSupplier),
-        theyOweUs: Number(supplier.balanceSupplierOwesUs),
+        remainingOwed: balances.balanceOwedToSupplier,
+        theyOweUs: balances.balanceSupplierOwesUs,
         purchaseCount: purchases.length,
+        returnCount: returns.length,
         paymentCount: payments.length,
         supplierPaidUsTotal: theyPaidUs,
       },
       purchases,
       payments,
+      returns,
     },
   });
 }));

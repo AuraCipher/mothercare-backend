@@ -347,6 +347,8 @@ model User {
   stationaryRecordsCreated  StudentStationaryRecord[] @relation("StudentStationaryRecordCreatedBy")
   stationarySupplierPayments StationarySupplierPayment[] @relation("StationarySupplierPaymentCreatedBy")
   stationaryRestockPurchases StationaryRestockPurchase[] @relation("StationaryRestockCreatedBy")
+  stationaryReturnReasonsCreated   StationaryReturnReason[]     @relation("StationaryReturnReasonCreatedBy")
+  stationarySupplierReturnsCreated StationarySupplierReturn[]   @relation("StationarySupplierReturnCreatedBy")
   staffAttendances           StaffAttendance[]           @relation("StaffAttendanceStaff")
   staffAttendanceMarkedBy    StaffAttendance[]           @relation("StaffAttendanceMarkedBy")
   payrollPaymentsReceived    PayrollPaymentDetail[]      @relation("PayrollPayee")
@@ -571,6 +573,8 @@ model Branch {
   stationaryStockMovements StationaryStockMovement[]
   studentStationaryRecords StudentStationaryRecord[]
   stationaryRestockPurchases StationaryRestockPurchase[]
+  stationaryReturnReasons    StationaryReturnReason[]
+  stationarySupplierReturns  StationarySupplierReturn[]
   branchExpenseCategories    BranchExpenseCategory[]
   utilityProviders           UtilityProvider[]
   branchOutgoingPayments     BranchOutgoingPayment[]
@@ -3147,6 +3151,7 @@ model StationarySupplier {
   products StationaryProduct[]
   restockPurchases StationaryRestockPurchase[]
   payments StationarySupplierPayment[]
+  returns StationarySupplierReturn[]
 
   @@unique([branchId, name])
   @@unique([id, branchId])
@@ -3192,6 +3197,7 @@ model StationaryProduct {
   stockMovements StationaryStockMovement[]
   recordItems    StudentStationaryRecordItem[]
   purchaseItems  StationaryPurchaseItem[]
+  returnItems    StationarySupplierReturnItem[]
 
   @@unique([branchId, categoryId, name])
   @@unique([id, branchId])
@@ -3257,6 +3263,70 @@ model StationaryStockMovement {
   @@index([productId, createdAt])
   @@index([movementType])
   @@map("stationary_stock_movements")
+}
+
+// Branch-wide reusable return reasons (shared by all stationary suppliers).
+model StationaryReturnReason {
+  id          String   @id @default(uuid())
+  branchId    String
+  name        String
+  isActive    Boolean  @default(true)
+  createdById String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  branch    Branch                    @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  createdBy User?                     @relation("StationaryReturnReasonCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  returns   StationarySupplierReturn[]
+
+  @@unique([branchId, name])
+  @@unique([id, branchId])
+  @@index([branchId, isActive])
+  @@map("stationary_return_reasons")
+}
+
+model StationarySupplierReturn {
+  id               String   @id @default(uuid())
+  branchId         String
+  supplierId       String
+  reasonId         String?
+  reasonSnapshot   String
+  returnDate       DateTime @default(now())
+  totalReturnAmount Decimal @db.Decimal(12, 2)
+  note             String?
+  idempotencyKey   String?  @unique
+  createdById      String?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  branch    Branch                     @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  supplier  StationarySupplier         @relation(fields: [supplierId, branchId], references: [id, branchId], onDelete: Restrict)
+  reason    StationaryReturnReason?    @relation(fields: [reasonId, branchId], references: [id, branchId], onDelete: SetNull)
+  createdBy User?                      @relation("StationarySupplierReturnCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  items     StationarySupplierReturnItem[]
+
+  @@unique([id, branchId])
+  @@index([branchId, returnDate])
+  @@index([supplierId])
+  @@map("stationary_supplier_returns")
+}
+
+model StationarySupplierReturnItem {
+  id              String  @id @default(uuid())
+  returnId        String
+  productId       String
+  returnedBundles Int
+  returnedUnits   Int
+  quantity        Int     // total units = returnedBundles * unitsPerBundle + returnedUnits
+  unitCost        Decimal @db.Decimal(12, 2)
+  lineTotal       Decimal @db.Decimal(12, 2)
+
+  returnRecord StationarySupplierReturn @relation(fields: [returnId], references: [id], onDelete: Cascade)
+  product      StationaryProduct        @relation(fields: [productId], references: [id], onDelete: Restrict)
+
+  @@index([returnId])
+  @@index([productId])
+  @@map("stationary_supplier_return_items")
 }
 
 model StudentStationaryRecord {
