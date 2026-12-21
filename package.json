@@ -24,7 +24,7 @@
     "db:backup": "npx ts-node scripts/backup-postgres-r2.ts",
     "db:backup:restore-test": "npx ts-node scripts/backup-restore-test.ts",
     "db:backup:verify": "npx ts-node scripts/backup-verify.ts",
-    "seed:demo": "npx ts-node prisma/seed-demo-school.ts",
+    "seed:demo": "npx ts-node prisma/seed.ts",
     "db:reset:demo": "prisma migrate reset --force --skip-seed && npm run seed:demo",
     "db:migrate:deploy": "prisma migrate deploy",
     "db:seed": "prisma db seed",
