@@ -467,6 +467,41 @@ describe('CanteenService', () => {
       expect(prismaMock.canteenProduct.update).not.toHaveBeenCalled();
     });
 
+    test('repeat settlement adds cash, credit, loss and sent/returned/sold on a backdated sale', async () => {
+      mockSingleProduct();
+      prismaMock.canteenSale.create.mockResolvedValue({ id: 'sale-2' } as any);
+      prismaMock.$queryRaw.mockResolvedValue([{ id: 'row-1', unitsPerBox: 1 }] as any);
+      prismaMock.canteenDailyDispatch.findFirst.mockResolvedValueOnce({
+        id: 'dispatch-1', branchId, businessDate: '2026-07-05', status: 'SETTLED',
+        cashAmount: 100, creditAmount: 50, lossAmount: 20, totalSalesAmount: 170,
+      } as any);
+      prismaMock.canteenDailyDispatchItem.findMany.mockResolvedValue([
+        { productId: 'p1', sentQty: 5, returnedQty: 2, soldQty: 3, unitPriceSnapshot: 50 },
+      ] as any);
+
+      await canteenService.createSaleWithPaymentSplit(branchId, {
+        items: [{ productId: 'p1', sentQty: 4, returnedQty: 1, quantity: 3 }],
+        cashAmount: 60,
+        creditAmount: 0,
+        lossAmount: 90,
+        businessDate: '2026-07-05',
+        idempotencyKey: 'key-2',
+      }, 'user-1');
+
+      const update = (prismaMock.canteenDailyDispatch.update as jest.Mock).mock.calls[0][0];
+      expect(Number(update.data.cashAmount)).toBe(160);
+      expect(Number(update.data.creditAmount)).toBe(50);
+      expect(Number(update.data.lossAmount)).toBe(110);
+      expect(Number(update.data.totalSalesAmount)).toBe(320);
+      expect(prismaMock.canteenDailyDispatch.create).not.toHaveBeenCalled();
+
+      const itemCreate = (prismaMock.canteenDailyDispatchItem.createMany as jest.Mock).mock.calls[0][0];
+      expect(itemCreate.data[0]).toMatchObject({ sentQty: 9, returnedQty: 3, soldQty: 6 });
+
+      const sale = (prismaMock.canteenSale.create as jest.Mock).mock.calls[0][0].data;
+      expect(sale.soldAt.toISOString().slice(0, 10)).toBe('2026-07-05');
+    });
+
     test('idempotencyKey replay returns the settled dispatch without a second write', async () => {
       mockSingleProduct();
       prismaMock.canteenSale.create.mockResolvedValue({ id: 'sale-1' } as any);

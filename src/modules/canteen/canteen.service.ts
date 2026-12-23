@@ -46,6 +46,19 @@ function dayRange(dateStr: string) {
   return { start, end };
 }
 
+/** Backdated sale timestamp: selected UTC business day + current time-of-day. */
+function soldAtForBusinessDate(dateStr: string): Date {
+  const { start } = dayRange(dateStr);
+  const now = new Date();
+  return new Date(
+    start.getTime()
+      + now.getUTCHours() * 3_600_000
+      + now.getUTCMinutes() * 60_000
+      + now.getUTCSeconds() * 1_000
+      + now.getUTCMilliseconds(),
+  );
+}
+
 async function activeAcademicYearId(branchId: string) {
   const ay = await prisma.academicYear.findFirst({
     where: { branchId, status: 'ACTIVE' },
@@ -1359,6 +1372,69 @@ async function finalizeDailyDispatch(
   },
   createdById?: string,
 ) {
+  // A date may be settled more than once (backdated / repeat entries).
+  // Accumulate money and per-product quantities into the single SETTLED row
+  // for that business date instead of replacing it or creating a duplicate.
+  const existingSettled = await tx.canteenDailyDispatch.findFirst({
+    where: { branchId, businessDate: data.businessDate, status: CanteenDailyDispatchStatus.SETTLED },
+  });
+  if (existingSettled?.status === CanteenDailyDispatchStatus.SETTLED) {
+    const existingItems = (await tx.canteenDailyDispatchItem.findMany({
+      where: { dispatchId: existingSettled.id },
+    })) || [];
+    const merged = new Map<string, {
+      productId: string;
+      sentQty: number;
+      returnedQty: number;
+      soldQty: number;
+      unitPriceSnapshot: Prisma.Decimal | number;
+    }>();
+    for (const item of existingItems) {
+      merged.set(item.productId, {
+        productId: item.productId,
+        sentQty: item.sentQty,
+        returnedQty: item.returnedQty,
+        soldQty: item.soldQty,
+        unitPriceSnapshot: item.unitPriceSnapshot,
+      });
+    }
+    for (const line of data.lines) {
+      const prev = merged.get(line.productId);
+      merged.set(line.productId, {
+        productId: line.productId,
+        sentQty: (prev?.sentQty ?? 0) + line.sentQty,
+        returnedQty: (prev?.returnedQty ?? 0) + line.returnedQty,
+        soldQty: (prev?.soldQty ?? 0) + line.soldQty,
+        unitPriceSnapshot: line.unitPriceSnapshot,
+      });
+    }
+
+    const settled = await tx.canteenDailyDispatch.update({
+      where: { id: existingSettled.id },
+      data: {
+        cashAmount: money(Number(existingSettled.cashAmount) + data.cashAmount),
+        creditAmount: money(Number(existingSettled.creditAmount) + data.creditAmount),
+        lossAmount: money(Number(existingSettled.lossAmount) + data.lossAmount),
+        totalSalesAmount: money(Number(existingSettled.totalSalesAmount) + data.totalSalesAmount),
+        settledAt: new Date(),
+      },
+    });
+    await tx.canteenDailyDispatchItem.deleteMany({ where: { dispatchId: existingSettled.id } });
+    if (merged.size) {
+      await tx.canteenDailyDispatchItem.createMany({
+        data: Array.from(merged.values()).map((row) => ({
+          dispatchId: existingSettled.id,
+          productId: row.productId,
+          sentQty: row.sentQty,
+          returnedQty: row.returnedQty,
+          soldQty: row.soldQty,
+          unitPriceSnapshot: row.unitPriceSnapshot,
+        })),
+      });
+    }
+    return settled;
+  }
+
   let dispatch = data.dispatchId
     ? await tx.canteenDailyDispatch.findFirst({ where: { id: data.dispatchId, branchId } })
     : await tx.canteenDailyDispatch.findFirst({
@@ -1575,6 +1651,7 @@ async function createSaleRecord(
     lineItems: { productId: string; quantity: number; unitPriceAtSale: Prisma.Decimal }[];
     totalAmount: number;
     canteenAccountId: string | null;
+    soldAt?: Date;
   },
   createdById?: string,
 ) {
@@ -1584,6 +1661,7 @@ async function createSaleRecord(
       canteenAccountId: data.canteenAccountId,
       paymentType: data.paymentType,
       totalAmount: money(data.totalAmount),
+      ...(data.soldAt ? { soldAt: data.soldAt } : {}),
       createdById,
       items: {
         create: data.lineItems.map((li) => ({
@@ -1671,6 +1749,7 @@ export async function createSaleWithPaymentSplit(
   }
 
   const businessDate = normalizeBusinessDate(data.businessDate);
+  const soldAt = soldAtForBusinessDate(businessDate);
   const productIds = [...new Set(data.items.map((i) => i.productId))];
   const products = await loadDispatchProducts(branchId, productIds);
   const lines = normalizeDispatchLines(data.items, products, true);
@@ -1741,6 +1820,7 @@ export async function createSaleWithPaymentSplit(
           lineItems: cashLineItems,
           totalAmount: cashAmount,
           canteenAccountId: null,
+          soldAt,
         }, createdById));
       }
 
@@ -1772,6 +1852,7 @@ export async function createSaleWithPaymentSplit(
               lineItems: takenLineItems,
               totalAmount: allocation.amount,
               canteenAccountId: accountId,
+              soldAt,
             }, createdById));
           }
         } else {
@@ -1787,6 +1868,7 @@ export async function createSaleWithPaymentSplit(
             lineItems: creditLineItems,
             totalAmount: creditAmount,
             canteenAccountId: accountId,
+            soldAt,
           }, createdById));
         }
       }
@@ -1797,6 +1879,7 @@ export async function createSaleWithPaymentSplit(
           lineItems: allLineItems,
           totalAmount: lossAmount,
           canteenAccountId: null,
+          soldAt,
         }, createdById));
       }
 
